@@ -1,0 +1,357 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>opdash</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/vendor/uPlot.min.css">
+<link rel="stylesheet" href="/vendor/leaflet.css">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="mark"></span>opdash</div>
+  <nav>
+    <a href="#/" data-nav="drives">Drives</a>
+    <a href="#/device" data-nav="device">Device</a>
+  </nav>
+  <div class="top-right">
+    <button id="sync-now" class="btn sm" title="Pull new drives from the device">Sync</button>
+    <span id="dev-pill" class="pill off" title="Device status">device: —</span>
+  </div>
+</header>
+
+<main id="app">
+  <!-- DRIVES -->
+  <section id="view-drives" class="view">
+    <div class="view-head">
+      <h1>Drives</h1>
+      <div class="totals" id="totals"></div>
+      <button class="btn sm ghost" id="sel-toggle" title="Pick several drives to re-parse, stitch or clean up">Select</button>
+    </div>
+    <div class="bulkbar hidden" id="bulkbar">
+      <span id="sel-count">0 selected</span>
+      <button class="btn sm ghost" id="sel-all">Select all</button>
+      <button class="btn sm ghost" id="sel-none">Clear</button>
+      <span class="spacer"></span>
+      <select id="bulk-src" title="Which log to parse"><option value="rlog">rlog</option><option value="qlog">qlog</option></select>
+      <button class="btn sm" data-bulk="reparse" title="Parse the logs again from scratch (e.g. after a DBC or opdash update)">Re-parse</button>
+      <button class="btn sm ghost" data-bulk="postprocess" title="Parse logs and stitch any cameras not stitched yet">Parse + stitch</button>
+      <button class="btn sm ghost" data-bulk="prune" title="Delete camera segments already in a verified stitched video (logs kept)">Free up space</button>
+    </div>
+    <div id="drive-grid" class="drive-grid"></div>
+    <div id="drives-empty" class="empty hidden">
+      <p>No drives yet.</p>
+      <p class="muted">Set your device IP on the <a href="#/device">Device</a> tab, then press <b>Sync</b>.</p>
+    </div>
+  </section>
+
+  <!-- ROUTE -->
+  <section id="view-route" class="view hidden">
+    <div class="route-head">
+      <a href="#/" class="back" title="Back to drives">←</a>
+      <div class="route-title">
+        <h1 id="r-title">—</h1>
+        <div id="r-sub" class="muted mono"></div>
+      </div>
+      <div id="r-chips" class="chips"></div>
+    </div>
+
+    <div class="route-body">
+      <div class="col-left">
+        <div class="cam-bar">
+          <div id="cam-tabs" class="cam-toggles" title="Show / hide cameras"></div>
+          <div class="cam-actions">
+            <label class="chk" title="Re-encode to H.264 so any browser can play it (slower)"><input type="checkbox" id="h264"> H.264</label>
+            <button id="build-video" class="btn sm">Build videos</button>
+            <button id="theater" class="btn sm ghost" title="Give the cameras more room (T)">⛶</button>
+          </div>
+        </div>
+        <div class="video-wrap">
+          <div id="cams" class="cams"></div>
+          <div id="video-empty" class="video-empty hidden">
+            <div>No cameras shown.</div>
+            <div class="muted" id="video-hint">Turn one on above.</div>
+          </div>
+          <div class="hud mono" id="hud"></div>
+        </div>
+        <div class="transport">
+          <button id="play" class="btn icon" title="Play / pause (space)">▶</button>
+          <span class="mono" id="clock">0:00 / 0:00</span>
+          <select id="rate" title="Playback speed">
+            <option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option>
+            <option value="2">2×</option><option value="4">4×</option><option value="8">8×</option>
+          </select>
+          <span class="spacer"></span>
+          <button id="clip-in" class="btn sm ghost" title="Set clip start (I)">In</button>
+          <button id="clip-out" class="btn sm ghost" title="Set clip end (O)">Out</button>
+          <select id="clip-mode" title="What to export">
+            <option value="all">All shown cameras</option>
+            <option value="main">Main camera only</option>
+          </select>
+          <button id="clip-export" class="btn sm" disabled>Export clip</button>
+        </div>
+        <canvas id="timeline" class="timeline" height="54"></canvas>
+        <div class="legend-row">
+          <span><i class="sw eng"></i>engaged</span><span><i class="sw dis"></i>disengage</span>
+          <span><i class="sw alr"></i>alert</span><span><i class="sw lc"></i>lane change</span>
+          <span><i class="sw clip"></i>clip</span>
+        </div>
+        <div class="tabs small" id="left-tabs">
+          <button data-tab="map" class="on">Map</button>
+          <button data-tab="events">Events</button>
+          <button data-tab="vehicle" title="Every decoded CAN signal at the current moment">Vehicle</button>
+          <button data-tab="radar" title="Bird's-eye view of the radar objects, in sync with the video">Radar</button>
+          <button data-tab="info">Info</button>
+        </div>
+        <div class="tab-body">
+          <div id="tab-map"><div id="map"></div><div id="map-empty" class="empty hidden">No GPS in this drive.</div></div>
+          <div id="tab-events" class="hidden"><ul id="events" class="events"></ul></div>
+          <div id="tab-radar" class="hidden">
+            <div class="radar-bar">
+              <label class="chk" title="Tracked objects 0x500-0x507 (persistent)"><input type="checkbox" id="rd-tracks" checked> Tracks</label>
+              <label class="chk" title="Stationary detections 0x508-0x52C (guardrails, poles, signs; re-sorted every frame). Moving traffic is only in the tracks."><input type="checkbox" id="rd-dets" checked> Stationary detections</label>
+              <label class="chk" title="The car's own cruise-control lead (SCC11 on bus 0): known-good reference"><input type="checkbox" id="rd-scc" checked> SCC lead</label>
+              <label class="chk" title="openpilot's lead (radarState leadOne)"><input type="checkbox" id="rd-op" checked> openpilot lead</label>
+              <label class="chk" title="openpilot's lane lines (brighter = more confident), road edges (red) and planned path (green)"><input type="checkbox" id="rd-lanes" checked> Lanes</label>
+              <label class="chk" title="Where each tracked object was over the last second"><input type="checkbox" id="rd-trails" checked> Trails</label>
+              <label class="chk" title="The radar's lateral position is + to the right (confirmed against openpilot's lane lines). Tick to draw it the other way."><input type="checkbox" id="rd-flip"> Flip ↔</label>
+              <select id="rd-range" title="How far ahead to show"><option value="50">50 m</option><option value="100" selected>100 m</option><option value="200">200 m</option><option value="300">300 m</option></select>
+              <select id="rd-color" title="Colour by"><option value="ground">colour: moving vs stationary</option><option value="rel">colour: closing vs opening</option></select>
+            </div>
+            <div class="radar-wrap"><canvas id="radar"></canvas><div id="radar-tip" class="radar-tip hidden"></div></div>
+            <div class="muted small" id="radar-note"></div>
+            <table class="table compact" id="radar-table"></table>
+          </div>
+          <div id="tab-vehicle" class="hidden">
+            <div class="veh-bar">
+              <input id="veh-filter" type="search" placeholder="Filter: e.g. TEMP, TPMS, EMS11, door">
+              <label class="chk small" title="Show bytes of CAN messages the database doesn't know (for reverse engineering)"><input type="checkbox" id="veh-raw"> unknown msgs</label>
+            </div>
+            <div id="veh-note" class="muted small"></div>
+            <div id="veh-table" class="veh-table"></div>
+          </div>
+          <div id="tab-info" class="hidden"><dl id="info" class="kv"></dl></div>
+        </div>
+      </div>
+
+      <div class="col-right">
+        <div class="plot-bar">
+          <div class="seg" id="src-seg">
+            <button data-src="qlog" class="on">qlog</button><button data-src="rlog">rlog</button>
+          </div>
+          <select id="preset"><option value="">Layouts…</option></select>
+          <button id="add-panel" class="btn sm ghost" title="Add an empty plot">+ Plot</button>
+          <button id="derive" class="btn sm ghost" title="Make a new signal from an expression">ƒ Derived</button>
+          <span class="spacer"></span>
+          <select id="units" title="Speed unit for m/s signals">
+            <option value="mph">mph</option><option value="kmh">km/h</option><option value="ms">m/s</option>
+          </select>
+          <button id="csv" class="btn sm ghost" title="Export plotted signals as CSV">CSV</button>
+          <button id="reset-zoom" class="btn sm ghost" title="Reset zoom (double-click a plot)">Reset zoom</button>
+        </div>
+        <div class="plots-area">
+          <aside class="browser">
+            <input id="sig-search" type="search" placeholder="Search signals…  e.g. vEgo, steer torque">
+            <div id="sig-tree" class="tree"></div>
+          </aside>
+          <div id="plots" class="plots"></div>
+        </div>
+        <div id="not-processed" class="empty hidden">
+          <p>Logs for this drive haven't been parsed yet.</p>
+          <button id="process" class="btn">Parse <span id="proc-src">qlog</span></button>
+          <p class="muted">qlog is fast and covers most signals. rlog has every message at full rate.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- DEVICE -->
+  <section id="view-device" class="view hidden">
+    <div class="view-head"><h1>Device</h1></div>
+    <div class="device-grid">
+      <div class="card">
+        <h2>Devices on this network</h2>
+        <ul class="dev-list" id="dev-list"></ul>
+        <form id="dev-form" class="form">
+          <input type="hidden" name="id">
+          <div class="row2">
+            <label>Name <input name="name" placeholder="Sonata" autocomplete="off"></label>
+            <label>Device IP <input name="host" placeholder="192.168.1.42" autocomplete="off"></label>
+          </div>
+          <div class="row2">
+            <label>User <input name="user" value="comma"></label>
+            <label>Port <input name="port" type="number" value="22"></label>
+          </div>
+          <label>SSH private key <input name="ssh_key" placeholder="~/.ssh/id_ed25519 (blank = ssh default)"></label>
+          <label class="chk"><input type="checkbox" name="auto_sync"> Auto-sync while this device is on the network</label>
+          <div class="form-actions">
+            <button class="btn" type="submit" id="dev-save">Add device</button>
+            <button class="btn ghost" type="button" id="dev-new">New</button>
+          </div>
+        </form>
+        <p class="muted small">On the device: Settings → Network → Advanced → enable SSH and add your GitHub username. Its IP is shown on the same screen.</p>
+      </div>
+      <div class="card">
+        <h2>comma account</h2>
+        <p class="muted small">Downloads drives your devices uploaded to comma's servers, so a device that isn't on this Wi-Fi can still be synced. comma accounts sign in with Google, Apple or GitHub, so there's no password to enter here. Instead, open <a href="https://jwt.comma.ai" target="_blank" rel="noopener">jwt.comma.ai</a>, sign in, and paste the access token it shows. It's saved only in opdash's settings file on this computer.</p>
+        <div class="form">
+          <div class="pick-row"><input id="cloud-token" type="password" autocomplete="off" placeholder="Paste access token"><button class="btn sm" type="button" id="cloud-token-save">Save</button><button class="btn ghost sm" type="button" id="cloud-token-clear">Sign out</button></div>
+          <div class="muted small" id="cloud-state">Not signed in.</div>
+          <ul class="dev-list" id="cloud-devs"></ul>
+        </div>
+        <form id="cloud-form" class="form">
+          <fieldset>
+            <legend>Download from comma</legend>
+            <div id="cloud-kind-checks" class="checks"></div>
+            <div class="muted small">qlogs and qcamera upload on their own. rlogs and full cameras are only there after you ask comma connect to upload them.</div>
+            <div class="row2">
+              <label>Look back (days) <input name="cloud_days" type="number" min="1" max="365"></label>
+              <label title="Files downloaded at the same time. One download from comma's storage runs at roughly 1 MB/s, so on a fast connection 6-10 is much quicker.">Files at once <input name="cloud_parallel" type="number" min="1" max="16"></label>
+            </div>
+            <label class="chk"><input type="checkbox" name="cloud_auto_sync"> Check for new uploads every 30 min</label>
+          </fieldset>
+          <div class="form-actions"><button class="btn" type="submit">Save</button><button class="btn ghost" type="button" id="cloud-sync-now">Download new drives now</button></div>
+        </form>
+      </div>
+      <div class="card">
+        <h2>Settings</h2>
+        <form id="cfg-form" class="form">
+          <fieldset>
+            <legend>Wi-Fi sync pulls these files</legend>
+            <div id="kind-checks" class="checks"></div>
+          </fieldset>
+          <fieldset>
+            <legend>After a download</legend>
+            <label class="chk"><input type="checkbox" name="auto_process"> Parse logs and stitch every camera into one video automatically</label>
+            <label class="chk"><input type="checkbox" name="stitch_h264"> Stitch as H.264 (slower; for browsers that can't play HEVC)</label>
+            <label class="chk" title="Only for finished drives, and only after the stitched video is checked. rlogs/qlogs are always kept."><input type="checkbox" name="prune_camera_segments"> Delete camera segments once stitched (logs are kept)</label>
+            <div class="row2">
+              <label title="Drives parsed at the same time. The CPU is shared between them.">Parse at once <input name="parse_workers" type="number" min="1" max="8"></label>
+              <label title="Drives stitched at the same time. Copying video is mostly disk work; H.264 is CPU-heavy.">Stitch at once <input name="video_workers" type="number" min="1" max="8"></label>
+            </div>
+            <label title="Used only when video is re-encoded: H.264 stitching, re-encoded clips and multi-camera clips. Plain stitching copies the video and needs no encoder.">Video encoder
+              <select name="video_encoder">
+                <option value="auto">Auto (graphics card if available)</option>
+                <option value="nvenc">NVIDIA (NVENC)</option>
+                <option value="qsv">Intel Quick Sync</option>
+                <option value="amf">AMD (AMF)</option>
+                <option value="cpu">CPU only</option>
+              </select></label>
+            <div class="muted small" id="encoder-note">Checking which encoders work…</div>
+            <div class="muted small">Changes to the two "at once" numbers apply after restarting opdash.</div>
+          </fieldset>
+          <div class="row2">
+            <label>Auto-sync every (min) <input name="auto_sync_minutes" type="number" min="1"></label>
+            <label title="Caps copying from the device over Wi-Fi. Its Wi-Fi firmware crashes under heavy load. 0 = no cap. Applies right away, even mid-copy.">Sync speed cap (MB/s) <input name="sync_limit_mbps" type="number" min="0" step="0.5"></label>
+            <label class="chk"><input type="checkbox" name="skip_while_onroad"> Skip while driving</label>
+          </div>
+          <div class="form-actions"><button class="btn" type="submit">Save</button></div>
+        </form>
+      </div>
+      <div class="card">
+        <h2>Status <select id="dev-pick" class="inline-sel"></select></h2>
+        <dl id="dev-info" class="kv"><dt>State</dt><dd class="muted">not checked</dd></dl>
+        <div class="form-actions"><button class="btn ghost sm" type="button" id="dev-diag">Diagnose connection</button><button class="btn ghost sm" type="button" id="dev-reboot">Reboot device</button><span class="muted small" id="dev-diag-note"></span></div>
+        <pre class="diag hidden" id="dev-diag-out"></pre>
+        <div class="form-actions"><button class="btn ghost sm" id="fetch-schema">Re-fetch log schema</button></div>
+        <p class="muted small" id="schema-note"></p>
+      </div>
+      <div class="card">
+        <h2>Storage folder</h2>
+        <p class="muted small">Drives are saved as <code>folder\&lt;device ID&gt;\&lt;route&gt;\&lt;segment&gt;\</code>, with stitched video in <code>&lt;route&gt;\video</code> and clips in <code>&lt;route&gt;\clips</code>.</p>
+        <div class="form">
+          <label>Current folder <span class="pathline mono" id="storage-cur">—</span></label>
+          <div class="pick-row"><input id="storage-path" placeholder="C:\Users\you\Desktop\Openpilot\drives"><button class="btn ghost sm" type="button" data-browse="storage-path">Browse…</button></div>
+          <label class="chk"><input type="checkbox" id="storage-move" checked> Move drives already saved into the new folder</label>
+          <div class="form-actions"><button class="btn" type="button" id="storage-save">Use this folder</button></div>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Import drives</h2>
+        <p class="muted small">Bring in drives already on this computer: <code>route\000_rlog.zst</code>, <code>route--0\rlog.zst</code>, or another opdash folder. Pick the storage folder itself to tidy drives sitting loose in it.</p>
+        <div class="form">
+          <div class="pick-row"><input id="import-path" placeholder="Folder to import from"><button class="btn ghost sm" type="button" data-browse="import-path">Browse…</button></div>
+          <label>Device ID <input id="import-dongle" placeholder="blank = read from the logs when parsed"></label>
+          <label class="chk"><input type="checkbox" id="import-move"> Move instead of copy</label>
+          <div class="form-actions"><button class="btn" type="button" id="import-go">Import</button></div>
+        </div>
+      </div>
+      <div class="card">
+        <h2>CAN database</h2>
+        <p class="muted small"><b>Auto</b> uses exactly the DBC files openpilot uses for your car: it reads the car fingerprint from the logs and asks your device's opendbc. Raw CAN is decoded with DBC files from <a href="https://github.com/commaai/opendbc" target="_blank" rel="noopener">commaai/opendbc</a> (copied from your device, or downloaded from GitHub if the device is offline), giving engine, tire, door, climate and other signals openpilot doesn't use. Applies the next time a drive is parsed (Info tab → Clear cache, then parse).</p>
+        <div class="form">
+          <label>Database <select id="dbc-choice"></select></label>
+          <div class="muted small" id="dbc-map"></div>
+          <div class="form-actions"><button class="btn" type="button" id="dbc-save">Save</button><button class="btn ghost sm" type="button" id="dbc-fetch">Re-fetch DBC files</button></div>
+          <fieldset>
+            <legend>Your own DBC files, per car</legend>
+            <div class="muted small">Files in <code id="dbc-custom-dir">…</code> are added on top of the database above, for the cars ticked here. Cars are listed by the model openpilot detected in their drives.</div>
+            <div id="dbc-cars" class="dbc-cars"></div>
+            <label class="chk"><input type="checkbox" id="dbc-cars-reparse" checked> Re-parse the drives of cars whose files changed</label>
+            <div class="form-actions"><button class="btn" type="button" id="dbc-cars-save">Save</button></div>
+            <div class="muted small" id="dbc-cars-note"></div>
+          </fieldset>
+        </div>
+      </div>
+      <div class="card wide">
+        <div class="card-head">
+          <h2>On the device <span class="muted" id="remote-dev-name"></span></h2>
+          <div><button class="btn sm ghost" id="refresh-remote">Refresh</button></div>
+        </div>
+        <table class="table" id="remote-table">
+          <thead><tr><th>Route</th><th>Segments</th><th>Size</th><th>Logs</th><th>qcam</th><th>fcam</th><th>ecam</th><th>dcam</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <p class="muted small" id="remote-note"></p>
+      </div>
+      <div class="card wide" id="cloud-card">
+        <div class="card-head">
+          <h2>On comma's servers <select id="cloud-pick" class="inline-sel"></select></h2>
+          <div><button class="btn sm ghost" id="refresh-cloud">Refresh</button></div>
+        </div>
+        <table class="table" id="cloud-table">
+          <thead><tr><th>Route</th><th>Segments</th><th>Logs</th><th>qcam</th><th>fcam</th><th>ecam</th><th>dcam</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <p class="muted small" id="cloud-note"></p>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div id="jobs" class="jobs"></div>
+<div id="tooltip" class="tooltip hidden"></div>
+
+<dialog id="folder-dlg" class="folder-dlg">
+  <div class="form">
+    <h2>Choose a folder</h2>
+    <div class="roots" id="fd-roots"></div>
+    <div class="pick-row"><button class="btn ghost sm" id="fd-up" type="button" title="Up one folder">↑</button><input id="fd-path" class="mono"></div>
+    <ul class="fd-list" id="fd-list"></ul>
+    <div class="pick-row"><input id="fd-new" placeholder="New folder name"><button class="btn ghost sm" id="fd-mk" type="button">Create</button></div>
+    <div class="form-actions"><button class="btn" id="fd-ok" type="button">Select this folder</button><button class="btn ghost" id="fd-cancel" type="button">Cancel</button></div>
+  </div>
+</dialog>
+
+<dialog id="derive-dlg">
+  <form method="dialog" class="form">
+    <h2>Derived signal</h2>
+    <label>Name <input id="d-name" placeholder="speed_error"></label>
+    <label>a = <input id="d-a" list="sig-datalist" placeholder="/carState/vEgo"></label>
+    <label>b = <input id="d-b" list="sig-datalist" placeholder="(optional)"></label>
+    <label>c = <input id="d-c" list="sig-datalist" placeholder="(optional)"></label>
+    <label>Expression <input id="d-expr" placeholder="a - b      Math.abs(a)*2.237      a > 0.5 ? 1 : 0"></label>
+    <p class="muted small">Evaluated at each sample of <b>a</b>; b and c use their latest value. <code>t</code>, <code>dt</code>, <code>da</code> (derivative of a) and Math functions are available.</p>
+    <datalist id="sig-datalist"></datalist>
+    <div class="form-actions"><button class="btn" value="ok">Add</button><button class="btn ghost" value="cancel">Cancel</button></div>
+  </form>
+</dialog>
+
+<script src="/vendor/uPlot.iife.min.js"></script>
+<script src="/vendor/leaflet.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

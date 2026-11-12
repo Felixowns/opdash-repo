@@ -1,0 +1,10 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# your data: drives, parsed logs, videos, config (holds your comma token) - never commit these
+opdash-data/
+config.json
+*.log
