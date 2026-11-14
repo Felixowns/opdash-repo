@@ -350,3 +350,7 @@ pre.diag { max-height: 420px; overflow: auto; background: var(--bg); border: 1px
 .syscheck code { background: rgba(0,0,0,.3); padding: 1px 6px; border-radius: 4px; margin-left: 6px; user-select: all; }
 .syscheck button { margin-left: auto; }
 .syscheck button + button { margin-left: 4px; }
+
+/* plot hover dots: at the real value under the cursor */
+.hoverdot { position: absolute; left: 0; top: 0; width: 8px; height: 8px; margin: -4px 0 0 -4px; border-radius: 50%;
+  border: 1.5px solid #0b0d10; pointer-events: none; display: none; z-index: 2; }

@@ -1440,7 +1440,7 @@ function addPanel(series, save = true) {
     const opts = {
       width: body.clientWidth || 600, height,
       legend: { show: false },
-      cursor: { sync: { key: "op", setSeries: false }, drag: { x: true, y: false, setScale: false }, points: { size: 6 } },
+      cursor: { sync: { key: "op", setSeries: false }, drag: { x: true, y: false, setScale: false }, points: { show: false } },
       scales: { x: { time: false, range: () => R.xRange || [0, R.duration || 1] } },
       axes: [
         { stroke: "#8b94a1", grid: { stroke: "#1f252c", width: 1 }, ticks: { stroke: "#2a313a" }, font: "11px JetBrains Mono", values: (u, v) => v.map(fmtDur), space: 70 },
@@ -1468,10 +1468,26 @@ function addPanel(series, save = true) {
             setXRange([a, b]);
           }
         }],
-        setCursor: [(u) => { const i = u.cursor.idx; if (i != null && !R.playing) { const t = u.data[0][i]; for (const [k, path] of P.series.entries()) { const sp = head.querySelector(`[data-i="${k}"] .v`); const d = R.data.get(path); const v = d ? sampleAt(path, t) : null; if (sp) sp.textContent = fmtSig(path, d ? v : null); } } }],
+        // Readout and hover dots use the cursor's own time, not the nearest drawn point: the value shown
+        // is the real sample in effect at that instant (last one at or before it), from the full data.
+        setCursor: [(u) => {
+          const left = u.cursor.left, on = left != null && left >= 0, t = on ? u.posToVal(left, "x") : null;
+          live.forEach(([path, d, i], si) => {
+            const v = on ? sampleAt(path, t) : null, dot = P.dots?.[si];
+            if (dot) {
+              const y = typeof v === "number" ? u.valToPos(v * kOf[si], "y") : NaN;
+              const show = on && Number.isFinite(y) && y >= 0 && y <= u.over.clientHeight;
+              dot.style.display = show ? "block" : "none";
+              if (show) dot.style.transform = `translate(${left}px, ${y}px)`;
+            }
+            if (on && !R.playing) { const sp = head.querySelector(`[data-i="${i}"] .v`); if (sp) sp.textContent = fmtSig(path, v); }
+          });
+        }],
       },
     };
+    P.dots = null;
     P.plot = new uPlot(opts, P.plotData(body.clientWidth || 600), body);
+    P.dots = live.map(([, , i]) => { const el = h("div", { class: "hoverdot" }); el.style.background = COLORS[i % COLORS.length]; P.plot.over.append(el); return el; });
     P.playhead = h("div", { class: "playhead" }); P.plot.over.append(P.playhead);
     P.refreshData = () => { if (P.plot) { P.plot.setData(P.plotData(P.plot.bbox.width / (window.devicePixelRatio || 1) || body.clientWidth), false); P.plot.redraw(); P.cursor(R.t); } };
     P.plot.over.addEventListener("click", (e) => { if (!e.detail || Date.now() - (P.justZoomed || 0) < 300) return; const t = P.plot.posToVal(e.offsetX, "x"); setTime(t, true); });
