@@ -206,7 +206,10 @@ def stitch(job, seg_files: dict, vdir: Path, camera: str, h264: bool = False) ->
     def build(enc):
         dec, venc = h264_args(enc, 22) if h264 else ([], ["-c:v", "copy"])
         if camera == "qcamera":
-            return [ff, *dec, "-f", "concat", "-safe", "0", "-i", str(lst), *venc, *tail]
+            # the microphone can start several seconds after the camera: look further into the
+            # first segment so ffmpeg finds the audio format instead of giving up on the header
+            probe = ["-probesize", "50M", "-analyzeduration", "120M"]
+            return [ff, *dec, *probe, "-f", "concat", "-safe", "0", "-i", str(lst), *venc, *tail]
         tag = [] if h264 else ["-tag:v", "hvc1"]  # hvc1 tag lets Safari/Chrome play HEVC-in-MP4
         return [ff, *dec, "-fflags", "+genpts", "-f", "hevc", "-r", str(FPS), "-i", "pipe:0", *venc, *tag,
                 "-r", str(FPS), *tail]
