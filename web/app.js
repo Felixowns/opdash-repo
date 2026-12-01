@@ -463,7 +463,8 @@ function initRouteUi() {
   $("#radar").onmousemove = radarHover;
   $("#radar").onmouseleave = () => $("#radar-tip").classList.add("hidden");
   $("#play").onclick = togglePlay;
-  $("#rate").onchange = (e) => { for (const T of R.tiles.values()) if (T.el) T.el.playbackRate = +e.target.value; };
+  $("#rate").onchange = (e) => { for (const T of R.tiles.values()) if (T.el) T.el.playbackRate = +e.target.value; if (R.aud) R.aud.el.playbackRate = +e.target.value; };
+  $("#sound").onclick = () => { soundOn = !soundOn; ls.set("sound", soundOn); audioSetup(); if (R.playing) syncFollowers(R.t, true); };
   const theater = (on) => { $(".route-body").classList.toggle("theater", on); ls.set("theater", on); setTimeout(() => { for (const p of R.panels) p.resize?.(); drawTimeline(); R.map?.invalidateSize(); }, 50); };
   theater(ls.get("theater", false));
   $("#theater").onclick = () => theater(!$(".route-body").classList.contains("theater"));
@@ -491,6 +492,7 @@ function initRouteUi() {
     else if (e.key === "i") $("#clip-in").click();
     else if (e.key === "o") $("#clip-out").click();
     else if (e.key === "t") $("#theater").click();
+    else if (e.key === "m") $("#sound").click();
     else if (/^[1-4]$/.test(e.key)) $$(".cam-toggle")[+e.key - 1]?.click();
   });
 }
@@ -734,6 +736,31 @@ function buildTiles() {
   }
   clipUi();
   OV.win = null; OV.key = null; overlayDraw(true);
+  audioSetup();
+}
+
+// ------------------------------------------------------------------ cabin audio
+// openpilot records the microphone into the low-res road video only. Its audio plays from that
+// video, kept in step with the main clock like the other cameras: the low-res tile when it's shown,
+// otherwise a hidden player.
+let soundOn = ls.get("sound", false);
+function audioSetup() {
+  if (R.aud) { R.aud.el.pause(); R.aud.el.removeAttribute("src"); R.aud.el.load(); R.aud = null; }
+  const q = pickVideo("qcamera"), btn = $("#sound");
+  const has = !!q?.audio;
+  btn.classList.toggle("hidden", !has);
+  btn.textContent = soundOn ? "🔊" : "🔇";
+  for (const T of R.tiles.values()) if (T.el) T.el.muted = true;
+  if (!has || !soundOn) return;
+  const tileQ = R.tiles.get("qcamera");
+  if (tileQ?.el) { tileQ.el.muted = false; return; }
+  const el = h("video", { preload: "auto", playsinline: "" });
+  el.style.display = "none";
+  el.src = `/api/routes/${encodeURIComponent(R.id)}/video/${q.file}`;
+  el.playbackRate = +$("#rate").value;
+  document.body.append(el);
+  R.aud = { el, meta: q };
+  el.addEventListener("loadedmetadata", () => syncFollowers(R.t, true), { once: true });
 }
 
 // Route time -> position in a stitched video. coverage() returns null inside gaps;
@@ -786,7 +813,7 @@ const mainEl = () => R.tiles.get(R.main)?.el || null;
 // nudge playback rate on small drift, pause + show a notice where a camera has no footage.
 function syncFollowers(t, hard) {
   const rate = +$("#rate").value;
-  for (const T of R.tiles.values()) {
+  for (const T of [...R.tiles.values(), ...(R.aud ? [{ ...R.aud, cam: "audio" }] : [])]) {
     if (!T.el) continue;
     const vt = coverage(t, T.meta);
     T.gap?.classList.toggle("hidden", vt != null);
@@ -802,7 +829,7 @@ function syncFollowers(t, hard) {
 }
 function togglePlay() {
   const m = mainEl(); if (!m) return;
-  if (m.paused) m.play().catch(() => {}); else { m.pause(); for (const T of R.tiles.values()) T.el?.pause(); }
+  if (m.paused) m.play().catch(() => {}); else { m.pause(); for (const T of R.tiles.values()) T.el?.pause(); R.aud?.el.pause(); }
 }
 let lastSync = 0;
 function tick() {

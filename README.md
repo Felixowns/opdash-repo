@@ -79,6 +79,10 @@ car, and a mini GPS trace (green = engaged).
   planned path and lead drawn on the road and wide cameras, like the device screen. It uses
   openpilot's own camera and calibration math and pairs each video frame with the model
   output computed from it.
+- **Cabin audio**: if "Record and upload microphone audio" is on in openpilot, the
+  microphone track recorded with the low-res road camera is kept when stitching. Turn it
+  on with 🔇/🔊 next to the speed selector (or M); it plays in step with whichever camera
+  you're watching.
 - HEVC is remuxed without re‑encoding (fast). Tick **H.264** to transcode for browsers
   that can't play HEVC (Firefox, some Linux Chrome builds).
 - **Timeline** under the video: engaged spans, disengagements (red), alerts (amber),

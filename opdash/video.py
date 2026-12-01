@@ -151,6 +151,15 @@ def _probe_duration(path: Path) -> float | None:
         return None
 
 
+def _has_audio(path: Path) -> bool:
+    probe = shutil.which("ffprobe")
+    if not probe:
+        return False
+    p = subprocess.run([probe, "-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_name", "-of", "csv=p=0",
+                        str(path)], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    return bool(p.stdout.strip())
+
+
 def _watch_progress(proc, total_s: float, job, label: str):
     """Read `-progress pipe:1` lines and report."""
     rx = re.compile(r"out_time_(?:us|ms)=(\d+)")
@@ -174,7 +183,10 @@ def stitch(job, seg_files: dict, vdir: Path, camera: str, h264: bool = False) ->
     nums = sorted(segs)
     total_s = len(nums) * SEG_SECONDS
     ff = ffmpeg_bin()
-    tail = ["-an", "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", "-loglevel", "error", "-y", str(tmp)]
+    # openpilot records the microphone (when "Record and upload microphone audio" is on) into qcamera.ts
+    # only, as AAC: keep it there; the other cameras have no audio
+    audio = ["-map", "0:v:0", "-map", "0:a:0?", "-c:a", "copy"] if camera == "qcamera" else ["-an"]
+    tail = [*audio, "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", "-loglevel", "error", "-y", str(tmp)]
     label = f"{CAMERAS[camera]}{' → H.264' if h264 else ''}"
     lst = out.parent / f"{camera}_list.txt"
 
@@ -233,7 +245,7 @@ def stitch(job, seg_files: dict, vdir: Path, camera: str, h264: bool = False) ->
         mapping.append({"seg": n, "video_start": start, "route_start": n * SEG_SECONDS, "duration": seg_dur})
     meta = {"camera": camera, "label": CAMERAS[camera], "h264": h264 or camera == "qcamera",
             "codec": "h264" if (h264 or camera == "qcamera") else "hevc",
-            "duration": dur, "segments": mapping, "fps": FPS}
+            "duration": dur, "segments": mapping, "fps": FPS, "audio": _has_audio(out)}
     meta_path.write_text(json.dumps(meta))
     meta["file"] = out.name
     return meta
