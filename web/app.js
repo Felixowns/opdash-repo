@@ -168,8 +168,15 @@ async function refreshDevice(showErrors = false) {
 }
 
 // ------------------------------------------------------------------ router
+// Leaving a drive hides its view but would leave its players running (and its cabin audio audible)
+function stopRoutePlayback() {
+  for (const T of R.tiles.values()) T.el?.pause();
+  R.aud?.el.pause();
+}
+
 function route() {
   const hash = location.hash || "#/";
+  if (!hash.startsWith("#/route/")) stopRoutePlayback();
   $$(".view").forEach((v) => v.classList.add("hidden"));
   $$("nav a").forEach((a) => a.classList.remove("on"));
   if (hash.startsWith("#/route/")) {
@@ -501,6 +508,7 @@ async function openRoute(id) {
   if (R.id !== id) {
     Object.assign(R, { id, data: new Map(), signals: new Map(), labels: new Map(), clipIn: null, clipOut: null, xRange: null, t: 0, video: null });
     for (const T of R.tiles.values()) if (T.el) { T.el.pause(); T.el.removeAttribute("src"); }
+    if (R.aud) { R.aud.el.pause(); R.aud.el.remove(); R.aud = null; }
     R.tiles = new Map(); R.focus = null;
     $("#plots").innerHTML = ""; R.panels = [];
   }
@@ -745,7 +753,7 @@ function buildTiles() {
 // otherwise a hidden player.
 let soundOn = ls.get("sound", false);
 function audioSetup() {
-  if (R.aud) { R.aud.el.pause(); R.aud.el.removeAttribute("src"); R.aud.el.load(); R.aud = null; }
+  if (R.aud) { R.aud.el.pause(); R.aud.el.removeAttribute("src"); R.aud.el.load(); R.aud.el.remove(); R.aud = null; }
   const q = pickVideo("qcamera"), btn = $("#sound");
   const has = !!q?.audio;
   btn.classList.toggle("hidden", !has);
