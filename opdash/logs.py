@@ -35,7 +35,7 @@ SKIP_WHICH = {
 SKIP_SUFFIX = ("EncodeData",)
 MAX_SCALAR_LIST = 16
 # model geometry worth keeping even though its lists are long (33 points)
-_GEOMETRY_RE = re.compile(r"^/modelV2/(laneLines/[0-3]/y|laneLines/0/x|roadEdges/[01]/y|position/[xy])$")
+_GEOMETRY_RE = re.compile(r"^/modelV2/(laneLines/[0-3]/[yz]|laneLines/0/x|roadEdges/[01]/[yz]|position/[xyz])$")
 MAX_STRUCT_LIST = 8
 MAX_DEPTH = 7
 MAX_SIGNALS_PER_WHICH = 600
@@ -184,7 +184,7 @@ def flatten(obj, prefix: str, out: dict, depth: int = 0):
                 flatten(v, f"{prefix}/{i}", out, depth + 1)
         elif isinstance(first, (int, float)) and _GEOMETRY_RE.match(prefix):
             # model lane lines / road edges / planned path: 33 points each; keep every other one
-            # (indices 0, 2, ... 32) so the radar view can draw the road ahead
+            # (indices 0, 2, ... 32) so the radar view and the camera overlay can draw the road ahead
             for i in range(0, len(obj), 2):
                 out[f"{prefix}/{i}"] = float(obj[i])
     # bytes / None / others are skipped
@@ -605,20 +605,24 @@ def compute_stats(store: SignalStore) -> dict:
     if r is not None and len(r[1]):
         stats["openpilot_long"] = bool(r[1][0])
 
-    # wall clock start
+    # wall clock start. The device's own clock can be wrong at the start of a drive (after a reboot
+    # with no internet it falls back to a fixed date until it syncs), so GPS time wins when the two
+    # disagree; GPS fixes report their own satellite time.
     wall = None
     r = store.get_valid("/initData/wallTimeNanos")
     if r is not None and len(r[1]) and r[1][0] > 1.5e18:
         wall = r[1][0] / 1e6 - (r[0][0] - tmin) * 1000
-    if wall is None:
-        for p in ("/gpsLocationExternal/unixTimestampMillis", "/gpsLocation/unixTimestampMillis"):
-            r = store.get_valid(p)
-            if r is not None:
-                ok = r[1] > 1.5e12
-                if ok.any():
-                    i = int(np.argmax(ok))
-                    wall = r[1][i] - (r[0][i] - tmin) * 1000
-                    break
+    gps = None
+    for p in ("/gpsLocationExternal/unixTimestampMillis", "/gpsLocation/unixTimestampMillis"):
+        r = store.get_valid(p)
+        if r is not None:
+            ok = (r[1] > 1.5e12) & (r[1] < 4e12)
+            if ok.any():
+                i = int(np.argmax(ok))
+                gps = r[1][i] - (r[0][i] - tmin) * 1000
+                break
+    if gps is not None and (wall is None or abs(gps - wall) > 120_000):
+        wall = gps
     stats["start_unix_ms"] = wall
 
     # speed / distance

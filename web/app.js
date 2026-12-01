@@ -91,7 +91,10 @@ async function pollJobs() {
   // running first, then queued (oldest first = order they'll run), then finished
   const rank = { running: 0, queued: 1, error: 2, done: 3 };
   shown.sort((a, b) => rank[a.status] - rank[b.status] || (a.status === "queued" ? a.created - b.created : b.created - a.created));
-  const box = $("#jobs"); box.innerHTML = "";
+  const box = $("#jobs");
+  // the list is rebuilt every second while jobs run: keep where the user scrolled to
+  const prevList = box.querySelector(".jobs-list"), keepScroll = prevList ? prevList.scrollTop : 0;
+  box.innerHTML = "";
   if (!shown.length) { jobTimer = setTimeout(pollJobs, 5000); return; }
   const parts = [];
   if (running) parts.push(`${running} running`);
@@ -120,6 +123,7 @@ async function pollJobs() {
         j.status === "running" ? h("div", { class: "bar" }, h("i", { style: `width:${j.progress * 100}%` })) : null));
     }
     box.append(listEl);
+    listEl.scrollTop = keepScroll;
   }
   jobTimer = setTimeout(pollJobs, running || queued ? 1000 : 5000);
 }
@@ -455,7 +459,7 @@ function initRouteUi() {
     if (b.dataset.tab === "radar") radarShow();
     if (b.dataset.tab === "map" && R.map) setTimeout(() => R.map.invalidateSize(), 0);
   });
-  for (const id of ["rd-tracks", "rd-dets", "rd-scc", "rd-op", "rd-lanes", "rd-trails", "rd-flip", "rd-range", "rd-color"]) $("#" + id).onchange = () => radarDraw(true);
+  for (const id of ["rd-tracks", "rd-dets", "rd-scc", "rd-op", "rd-lanes", "rd-trails", "rd-flip", "rd-range", "rd-color", "rd-true"]) $("#" + id).onchange = () => radarDraw(true);
   $("#radar").onmousemove = radarHover;
   $("#radar").onmouseleave = () => $("#radar-tip").classList.add("hidden");
   $("#play").onclick = togglePlay;
@@ -463,6 +467,9 @@ function initRouteUi() {
   const theater = (on) => { $(".route-body").classList.toggle("theater", on); ls.set("theater", on); setTimeout(() => { for (const p of R.panels) p.resize?.(); drawTimeline(); R.map?.invalidateSize(); }, 50); };
   theater(ls.get("theater", false));
   $("#theater").onclick = () => theater(!$(".route-body").classList.contains("theater"));
+  $("#ov-toggle").checked = ovOn();
+  $("#ov-toggle").onchange = (e) => { ls.set("overlay", e.target.checked); overlayDraw(true); };
+  window.addEventListener("resize", () => overlayDraw(true));
   $("#clip-in").onclick = () => { R.clipIn = R.t; if (R.clipOut != null && R.clipOut <= R.clipIn) R.clipOut = null; clipUi(); };
   $("#clip-out").onclick = () => { R.clipOut = R.t; if (R.clipIn != null && R.clipIn >= R.clipOut) R.clipIn = null; clipUi(); };
   $("#clip-export").onclick = exportClip;
@@ -695,6 +702,10 @@ function buildTiles() {
           meta.codec === "hevc" ? h("span", {}, "Tick H.264 and press Rebuild.") : null));
       });
       T.el = el; tile.append(el);
+      if (OV_CAMS.has(c)) {
+        T.ov = h("canvas", { class: "ov-canvas" + (ovOn() ? "" : " hidden") }); tile.append(T.ov);
+        el.addEventListener("loadedmetadata", () => overlayDraw(true));
+      }
       T.gap = h("div", { class: "msg gap hidden" }, "No footage at this point");
       tile.append(T.gap);
       if (!R.main) {
@@ -722,6 +733,7 @@ function buildTiles() {
     R.tiles.set(c, T);
   }
   clipUi();
+  OV.win = null; OV.key = null; overlayDraw(true);
 }
 
 // Route time -> position in a stitched video. coverage() returns null inside gaps;
@@ -876,6 +888,7 @@ function setTime(t, seekVideo) {
   hud(t);
   vehRefresh(false);
   radarDraw();
+  overlayDraw();
 }
 function hud(t) {
   const s = R.stats || {}, el = $("#hud"); el.innerHTML = "";
@@ -893,6 +906,183 @@ function sampleAt(path, t) {
   while (hi - lo > 1) { const m = (lo + hi) >> 1; if (d.t[m] <= t) lo = m; else hi = m; }
   const v = d.t[hi] <= t ? d.v[hi] : d.v[lo];
   return Number.isNaN(v) ? null : v;
+}
+
+
+// ------------------------------------------------------------------ openpilot overlay on the road cameras
+// Draws openpilot's lane lines, road edges, planned path and lead the same way the device's UI does
+// (selfdrive/ui/onroad/model_renderer.py): model points are in the calibrated frame
+// (x forward, y right, z down), projected with K · view_from_device · R(rpyCalib).
+// Each camera frame is matched to the model output computed from it (modelV2.timestampEof).
+const OV_CAMS = new Set(["fcamera", "qcamera", "ecamera"]);
+const OV = { win: null, loading: null, key: null, src: null };
+const ovOn = () => ls.get("overlay", false) === true;
+// camera configs (openpilot common/transformations/camera.py). Picked by the video's aspect ratio:
+// AR0231/OX03C10 = 1928x1208, OS04C10 (comma four) = 1344x760.
+const OV_CFG = {
+  arox: { road: { w: 1928, h: 1208, f: 2648 }, wide: { w: 1928, h: 1208, f: 567 } },
+  os: { road: { w: 1344, h: 760, f: 1522 * 3 / 4 }, wide: { w: 1344, h: 760, f: 567 / 4 * 3 } },
+};
+const OV_K = Array.from({ length: 17 }, (_, i) => i * 2);
+function ovPaths() {
+  const ps = ["/modelV2/timestampEof", "/radarState/leadOne/dRel", "/radarState/leadOne/yRel", "/radarState/leadOne/status"];
+  for (const svc of ["liveCalibration", "extrinsicsCalibration"]) {
+    for (let i = 0; i < 3; i++) ps.push(`/${svc}/rpyCalib/${i}`, `/${svc}/wideFromDeviceEuler/${i}`);
+    ps.push(`/${svc}/height/0`, `/${svc}/calStatus`);
+  }
+  for (let i = 0; i < 4; i++) { ps.push(`/modelV2/laneLineProbs/${i}`); for (const k of OV_K) ps.push(`/modelV2/laneLines/${i}/y/${k}`, `/modelV2/laneLines/${i}/z/${k}`); }
+  for (let i = 0; i < 2; i++) { ps.push(`/modelV2/roadEdgeStds/${i}`); for (const k of OV_K) ps.push(`/modelV2/roadEdges/${i}/y/${k}`, `/modelV2/roadEdges/${i}/z/${k}`); }
+  for (const k of OV_K) ps.push(`/modelV2/laneLines/0/x/${k}`, `/modelV2/position/x/${k}`, `/modelV2/position/y/${k}`, `/modelV2/position/z/${k}`);
+  return ps;
+}
+async function ovFetch(t) {
+  const src = R.summary?.processed?.rlog ? "rlog" : R.source;
+  if (!OV.t0ns || OV.src !== R.id + src) {
+    try { OV.t0ns = (await api.get(`/api/routes/${encodeURIComponent(R.id)}/signals?source=${src}`)).t0_ns; } catch { OV.t0ns = null; }
+    OV.src = R.id + src;
+  }
+  const t0 = Math.max(0, t - 3), t1 = t + 12;
+  const job = (OV.loading = api.post(`/api/routes/${encodeURIComponent(R.id)}/window`, { source: src, t0, t1, paths: ovPaths() }));
+  try {
+    const r = await job;
+    if (OV.loading !== job) return;
+    OV.win = { t0: r.t0, t1: r.t1, sig: r.signals, id: R.id };
+  } catch { OV.win = null; }
+  if (OV.loading === job) OV.loading = null;
+  overlayDraw(true);
+}
+function ovIdx(d, t) {   // index of the last sample at or before t
+  if (!d || !d.t.length || t < d.t[0]) return -1;
+  let lo = 0, hi = d.t.length - 1;
+  while (hi - lo > 1) { const m = (lo + hi) >> 1; if (d.t[m] <= t) lo = m; else hi = m; }
+  return d.t[hi] <= t ? hi : lo;
+}
+const ovVal = (p, t) => { const d = OV.win?.sig[p]; const i = ovIdx(d, t); return i < 0 ? null : d.v[i]; };
+function ovFirst(...ps) { for (const p of ps) if (OV.win?.sig[p]) return p; return null; }
+function rotEuler(r, p, y) {   // Rz(yaw) @ Ry(pitch) @ Rx(roll)
+  const cx = Math.cos(r), sx = Math.sin(r), cy = Math.cos(p), sy = Math.sin(p), cz = Math.cos(y), sz = Math.sin(y);
+  return [[cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx],
+          [sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx],
+          [-sy, cy * sx, cy * cx]];
+}
+const mm3 = (A, B) => A.map((r) => [0, 1, 2].map((j) => r[0] * B[0][j] + r[1] * B[1][j] + r[2] * B[2][j]));
+function overlayDraw(force) {
+  const on = ovOn();
+  for (const T of R.tiles?.values() || []) T.ov?.classList.toggle("hidden", !on);
+  if (!on || !R.id) return;
+  const tiles = [...R.tiles.values()].filter((T) => T.ov && T.el && T.el.videoWidth);
+  if (!tiles.length) return;
+  const t = R.t || 0;
+  if (!OV.win || OV.win.id !== R.id || t < OV.win.t0 + 0.3 || t > OV.win.t1 - 2) { if (!OV.loading) ovFetch(t); if (!OV.win || OV.win.id !== R.id) { for (const T of tiles) ovClear(T); return; } }
+  // the model output computed from the frame on screen: latest whose frame was captured at or before t
+  const eof = OV.win.sig["/modelV2/timestampEof"];
+  let mt = null;
+  if (eof && OV.t0ns != null) {
+    let best = -1;
+    for (let i = 0; i < eof.t.length; i++) { const ft = (eof.v[i] - OV.t0ns) / 1e9; if (ft <= t + 0.001) best = i; else break; }
+    if (best >= 0 && t - (eof.v[best] - OV.t0ns) / 1e9 < 0.3) mt = eof.t[best];
+  } else {
+    const d = OV.win.sig["/modelV2/laneLines/0/x/32"]; const i = ovIdx(d, t + 0.05);
+    if (i >= 0 && t + 0.05 - d.t[i] < 0.3) mt = d.t[i];
+  }
+  const cal = ovFirst("/liveCalibration/rpyCalib/0", "/extrinsicsCalibration/rpyCalib/0");
+  const svc = cal ? cal.split("/")[1] : null;
+  for (const T of tiles) {
+    if (mt == null || !svc || T.gap && !T.gap.classList.contains("hidden")) { ovClear(T); continue; }
+    ovDrawTile(T, mt, t, svc);
+  }
+}
+function ovClear(T) { const c = T.ov; if (!c) return; c.getContext("2d").clearRect(0, 0, c.width, c.height); }
+function ovDrawTile(T, mt, t, svc) {
+  const c = T.ov, el = T.el, dpr = window.devicePixelRatio || 1;
+  const W = T.tile.clientWidth, H = T.tile.clientHeight;
+  if (c.width !== Math.round(W * dpr) || c.height !== Math.round(H * dpr)) { c.width = Math.round(W * dpr); c.height = Math.round(H * dpr); }
+  const g = c.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H);
+  // where the video sits inside the tile (object-fit: contain)
+  const vw = el.videoWidth, vh = el.videoHeight, s = Math.min(W / vw, H / vh), ox = (W - vw * s) / 2, oy = (H - vh * s) / 2;
+  const wide = T.cam === "ecamera";
+  const cfg = OV_CFG[Math.abs(vw / vh - 1344 / 760) < Math.abs(vw / vh - 1928 / 1208) ? "os" : "arox"][wide ? "wide" : "road"];
+  const fx = cfg.f * vw / cfg.w, fy = cfg.f * vh / cfg.h, cx = vw / 2, cy = vh / 2;
+  const at = (p) => ovVal(p, mt);
+  const rpy = [0, 1, 2].map((i) => ovVal(`/${svc}/rpyCalib/${i}`, mt));
+  if (rpy.some((x) => x == null)) return;
+  const VFD = [[0, 1, 0], [0, 0, 1], [1, 0, 0]];   // view_from_device
+  let R3 = mm3(VFD, rotEuler(...rpy));
+  if (wide) {
+    const w = [0, 1, 2].map((i) => ovVal(`/${svc}/wideFromDeviceEuler/${i}`, mt));
+    if (w.some((x) => x == null)) return;
+    R3 = mm3(VFD, mm3(rotEuler(...w), rotEuler(...rpy)));
+  }
+  const height = ovVal(`/${svc}/height/0`, mt) ?? 1.22;
+  const proj = (x, y, z) => {
+    const X = R3[0][0] * x + R3[0][1] * y + R3[0][2] * z, Y = R3[1][0] * x + R3[1][1] * y + R3[1][2] * z, Z = R3[2][0] * x + R3[2][1] * y + R3[2][2] * z;
+    if (Z < 1e-3) return null;
+    return [ox + s * (fx * X / Z + cx), oy + s * (fy * Y / Z + cy)];
+  };
+  const xs = OV_K.map((k) => at(`/modelV2/laneLines/0/x/${k}`));
+  const px = OV_K.map((k) => at(`/modelV2/position/x/${k}`));
+  if (xs.some((v) => v == null) || px.some((v) => v == null)) return;
+  const hasZ = at("/modelV2/laneLines/1/z/0") != null;
+  const line = (base, xArr, zDefault) => OV_K.map((k, i) => [xArr[i], at(`${base}/y/${k}`), hasZ ? at(`${base}/z/${k}`) ?? zDefault : zDefault]);
+  // like the device UI: draw out to the end of the planned path, 10-100 m
+  let maxD = Math.max(10, Math.min(100, px[px.length - 1]));
+  const lanes = [0, 1, 2, 3].map((i) => ({ pts: line(`/modelV2/laneLines/${i}`, xs, height), p: at(`/modelV2/laneLineProbs/${i}`) ?? 0 }));
+  const edges = [0, 1].map((i) => ({ pts: line(`/modelV2/roadEdges/${i}`, xs, height), sd: at(`/modelV2/roadEdgeStds/${i}`) ?? 1 }));
+  const path = line("/modelV2/position", px, 0);
+  const poly = (pts, half, zOff, dmax, noInvert) => {
+    const L = [], Rr = [];
+    let prev = null;
+    for (let i = 0; i < pts.length; i++) {
+      let [x, y, z] = pts[i];
+      if (x == null || y == null || z == null) continue;
+      if (x > dmax) {
+        if (!prev) break;
+        const f = (dmax - prev[0]) / (x - prev[0]);
+        x = dmax; y = prev[1] + (y - prev[1]) * f; z = prev[2] + (z - prev[2]) * f;
+      }
+      if (x >= 0) {
+        const a = proj(x, y - half, z + zOff), b = proj(x, y + half, z + zOff);
+        if (a && b) {
+          if (noInvert && L.length && a[1] > L[L.length - 1][1]) break;   // path going back up the screen on hills
+          L.push(a); Rr.push(b);
+        }
+      }
+      if (x >= dmax) break;
+      prev = [x, y, z];
+    }
+    return L.length > 1 ? L.concat(Rr.reverse()) : null;
+  };
+  const fill = (pts, style) => { if (!pts) return; g.beginPath(); g.moveTo(pts[0][0], pts[0][1]); for (const q of pts.slice(1)) g.lineTo(q[0], q[1]); g.closePath(); g.fillStyle = style; g.fill(); };
+  g.save(); g.beginPath(); g.rect(ox, oy, vw * s, vh * s); g.clip();
+  for (const l of lanes) fill(poly(l.pts, 0.025 * Math.max(l.p, 0.3) * 2, 0, maxD), `rgba(255,255,255,${Math.min(Math.max(l.p, 0), 0.7)})`);
+  for (const e of edges) fill(poly(e.pts, 0.025 * 2, 0, maxD), `rgba(255,0,0,${Math.min(Math.max(1 - e.sd, 0), 1)})`);
+  // path: stops short of the lead like the device UI
+  const ls1 = at("/radarState/leadOne/status"), ld = at("/radarState/leadOne/dRel"), ly = at("/radarState/leadOne/yRel");
+  let pathMax = maxD;
+  if (ls1 && ld != null) { const d2 = ld * 2; pathMax = Math.max(0, Math.min(maxD, d2 - Math.min(d2 * 0.35, 10))); }
+  const pp = poly(path, 0.9, height, pathMax, true);
+  if (pp) {
+    const ys = pp.map((q) => q[1]), top = Math.min(...ys), bot = Math.max(...ys);
+    const gr = g.createLinearGradient(0, bot, 0, top);
+    gr.addColorStop(0, "rgba(13,248,122,0.40)"); gr.addColorStop(0.5, "rgba(114,255,92,0.35)"); gr.addColorStop(1, "rgba(114,255,92,0)");
+    fill(pp, gr);
+  }
+  // lead chevron (openpilot's radarState lead), on the road at the lead's distance
+  if (ls1 && ld != null && ly != null) {
+    let zi = 0; for (let i = 0; i < px.length; i++) if (px[i] <= ld) zi = i;
+    const pz = (path[zi] && path[zi][2]) || 0;
+    const q = proj(ld, -ly, pz + height);
+    if (q) {
+      const sz = Math.max(15, Math.min(30, (25 * 30) / (ld / 3 + 30))) * 2.35 * s * (vw / cfg.w);
+      const x = q[0], y = q[1];
+      g.beginPath(); g.moveTo(x + sz * 1.25 + sz / 5, y + sz + sz / 10); g.lineTo(x, y - sz / 10); g.lineTo(x - sz * 1.25 - sz / 5, y + sz + sz / 10); g.closePath(); g.fillStyle = "rgba(218,202,37,1)"; g.fill();
+      g.beginPath(); g.moveTo(x + sz * 1.25, y + sz); g.lineTo(x, y); g.lineTo(x - sz * 1.25, y + sz); g.closePath();
+      const va = Math.min(1, (ld < 40 ? 1 - ld / 40 : 0) + Math.max(0, -(ovVal("/radarState/leadOne/vRel", mt) ?? 0) / 10));
+      g.fillStyle = `rgba(201,34,49,${va})`; g.fill();
+    }
+  }
+  g.restore();
+  if (!hasZ) { g.fillStyle = "rgba(0,0,0,.55)"; g.font = "11px system-ui"; g.fillText("flat-road overlay: re-parse this drive for hills", ox + 8, oy + 16); }
 }
 
 // ------------------------------------------------------------------ radar view
@@ -1008,7 +1198,11 @@ function radarDraw(force) {
   const dpr = window.devicePixelRatio || 1, W = wrap.clientWidth, H = Math.max(320, Math.min(620, Math.round(W * 1.25)));
   if (cv.width !== W * dpr || cv.height !== H * dpr) { cv.width = W * dpr; cv.height = H * dpr; cv.style.height = H + "px"; }
   const g = cv.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H);
-  const range = +$("#rd-range").value, latSpan = 15, flip = $("#rd-flip").checked ? -1 : 1;
+  const range = +$("#rd-range").value, flip = $("#rd-flip").checked ? -1 : 1;
+  // Sideways is normally zoomed (±15 m across the width) so lanes are readable, which makes curves look
+  // several times sharper than they are. "True scale" uses the same metres per pixel both ways.
+  const fwdPx = (H - 28 - 10) / range, trueScale = $("#rd-true").checked;
+  const latSpan = trueScale ? (W / 2 - 8) / fwdPx : 15, stretch = ((W / 2 - 8) / latSpan) / fwdPx;
   // Drawn with + to the left (openpilot's convention). The LF radar's LAT_POS and SCC11's ACC_ObjLatPos are
   // + to the RIGHT (checked against openpilot's lane lines on 13 bends), so they're negated; Flip undoes that.
   const padB = 28, Xop = (y) => W / 2 - (y / latSpan) * (W / 2 - 8), X = (y) => Xop(-flip * y), Y = (d) => H - padB - (d / range) * (H - padB - 10);
@@ -1021,6 +1215,9 @@ function radarDraw(force) {
     g.strokeStyle = line; g.lineWidth = 1; g.beginPath(); g.moveTo(0, Y(d)); g.lineTo(W, Y(d)); g.stroke();
     g.fillStyle = muted; g.fillText(`${d} m`, 4, Y(d) - 7);
   }
+  g.fillStyle = muted; g.textAlign = "right";
+  g.fillText(trueScale ? "true scale" : `sideways stretched ×${stretch.toFixed(1)}`, W - 8, H - 12);
+  g.textAlign = "start";
   // openpilot's view of the road. Model y is + to the right, so it's negated for this left-positive view;
   // its distances are from the camera, so they're shifted to the radar's position.
   const showModel = $("#rd-lanes").checked && rdHas("/modelV2/laneLines/1/y/0") && modelLive(t);

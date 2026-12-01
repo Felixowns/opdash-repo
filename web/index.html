@@ -64,6 +64,7 @@
         <div class="cam-bar">
           <div id="cam-tabs" class="cam-toggles" title="Show / hide cameras"></div>
           <div class="cam-actions">
+            <label class="chk" title="Draw openpilot's lane lines, road edges, planned path and lead on the road and wide cameras, like the device screen"><input type="checkbox" id="ov-toggle"> openpilot overlay</label>
             <label class="chk" title="Re-encode to H.264 so any browser can play it (slower)"><input type="checkbox" id="h264"> H.264</label>
             <button id="build-video" class="btn sm">Build videos</button>
             <button id="theater" class="btn sm ghost" title="Give the cameras more room (T)">⛶</button>
@@ -117,6 +118,7 @@
               <label class="chk" title="openpilot's lead (radarState leadOne)"><input type="checkbox" id="rd-op" checked> openpilot lead</label>
               <label class="chk" title="openpilot's lane lines (brighter = more confident), road edges (red) and planned path (green)"><input type="checkbox" id="rd-lanes" checked> Lanes</label>
               <label class="chk" title="Where each tracked object was over the last second"><input type="checkbox" id="rd-trails" checked> Trails</label>
+              <label class="chk" title="Same metres per pixel sideways and forward, so curves look as sharp as they really are. Off: sideways is zoomed so lanes are easy to tell apart."><input type="checkbox" id="rd-true"> True scale</label>
               <label class="chk" title="The radar's lateral position is + to the right (confirmed against openpilot's lane lines). Tick to draw it the other way."><input type="checkbox" id="rd-flip"> Flip ↔</label>
               <select id="rd-range" title="How far ahead to show"><option value="50">50 m</option><option value="100" selected>100 m</option><option value="200">200 m</option><option value="300">300 m</option></select>
               <select id="rd-color" title="Colour by"><option value="ground">colour: moving vs stationary</option><option value="rel">colour: closing vs opening</option></select>

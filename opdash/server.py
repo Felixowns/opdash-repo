@@ -211,7 +211,10 @@ class App:
         stats["source"] = source
         stats["dbc"] = [p.stem for p in dbc_paths]
         lib.parsed_dir(key).mkdir(parents=True, exist_ok=True)
-        (lib.parsed_dir(key) / "stats.json").write_text(json.dumps(stats))
+        # the drive's stats come from the log that covers it best (a few rlog segments must not
+        # replace stats computed from qlogs of the whole drive)
+        if source == self.best_source(key) or not (lib.parsed_dir(key) / "stats.json").exists():
+            (lib.parsed_dir(key) / "stats.json").write_text(json.dumps(stats))
         # a drive imported without knowing its device: file it under the dongle id from its logs
         dongle, route = parse_key(key)
         real = stats.get("dongle_id")
@@ -760,10 +763,17 @@ class App:
             out["pruned"] = self.prune(job, key)
         return {"key": key, "stitched": cams, **out}
 
+    def best_source(self, key: str) -> str:
+        """rlog when it covers the drive about as well as the qlog does; otherwise the qlog. Drives
+        downloaded from comma's servers often have qlogs for every segment but rlogs for only a few,
+        and parsing just those few made the whole drive look a few minutes long."""
+        segs = self.lib.segment_files(key)
+        n_r = sum(1 for f in segs.values() if any("rlog" in x for x in f))
+        n_q = sum(1 for f in segs.values() if any("qlog" in x for x in f))
+        return "rlog" if n_r and n_r >= 0.9 * n_q else "qlog"
+
     def parse_best(self, job, key: str, force: bool = False):
-        lib = self.lib
-        segs = lib.segment_files(key)
-        src = "rlog" if any("rlog" in f for f in segs.values()) else "qlog"
+        src = self.best_source(key)
         if force:
             return self.reparse(job, key, src)
         return {**self.process_route(job, key, src), "source": src}
