@@ -4,6 +4,21 @@ Runs on a computer on the same network as your comma device. It pulls drives ove
 stitches each route's one‑minute segments into a single video, and gives you a
 PlotJuggler‑style plotter synced to the video, map and an event timeline.
 
+![Drive view: road, wide and driver cameras synced with plots and the event timeline](docs/drive-view.png)
+
+## Screenshots
+
+| | |
+|---|---|
+| ![Drives list](docs/drives.png) **Drives**: every drive with time, distance, engaged %, disengagements and a GPS trace. | ![Steering and lateral plots](docs/drive-steering.png) **Plots**: any log or CAN signal, synced to the video and map. |
+| ![Radar view](docs/radar.png) **Radar**: radar tracks and detections over openpilot's lane lines and lead, for decoding radar messages. | ![Device and settings](docs/device.png) **Device**: devices on your network, comma account downloads, sync and video settings, per-car DBCs. |
+| ![Drives on the device](docs/device-drives.png) **On the device**: what's on the comma and what's already here. | ![Drives on comma's servers](docs/cloud.png) **On comma's servers**: uploaded drives you can download when the device isn't home. |
+
+<p align="center"><img src="docs/radar-highway.png" width="520" alt="Radar view on the highway"></p>
+<p align="center"><b>Radar on the highway</b>: all 8 radar tracks, the SCC lead and openpilot's lead lined up in the lane, guardrail detections on the left.</p>
+
+*Screenshots have location, faces, plates and device IDs blurred.*
+
 ```
 pip install -r requirements.txt
 python -m opdash --open            # http://localhost:8737
@@ -60,6 +75,10 @@ car, and a mini GPS trace (green = engaged).
   click a tile to make it big, ⛶ (or T) gives the cameras more room. The first shown
   camera is the clock; the others follow it and pause with a notice where they have no
   footage (missing segments).
+- **openpilot overlay** (tick it above the cameras): openpilot's lane lines, road edges,
+  planned path and lead drawn on the road and wide cameras, like the device screen. It uses
+  openpilot's own camera and calibration math and pairs each video frame with the model
+  output computed from it.
 - HEVC is remuxed without re‑encoding (fast). Tick **H.264** to transcode for browsers
   that can't play HEVC (Firefox, some Linux Chrome builds).
 - **Timeline** under the video: engaged spans, disengagements (red), alerts (amber),
@@ -70,6 +89,7 @@ car, and a mini GPS trace (green = engaged).
   time is shaded, disengagements are dashed red lines, enums show their names.
 - **Layouts**: Overview, Lateral, Torque tuning, Longitudinal, Lead/radar, Driver
   monitoring, Device health. Signals that don't exist on your version/fork are skipped.
+- Hovering a plot shows the exact recorded value at the cursor's time, at any zoom.
 - **Derived signals** (ƒ): e.g. `a - b`, `abs(a) * 2.237`, `da` (derivative of a).
 - **Units**: m/s speed fields shown in mph, km/h or m/s.
 - **Map** (Leaflet/OSM) colored by engagement, car marker follows the video.
