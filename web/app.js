@@ -290,8 +290,9 @@ function initBulk() {
   $$("[data-bulk]").forEach((b) => b.onclick = async () => {
     const action = b.dataset.bulk, n = SEL.picked.size;
     const what = { reparse: `Re-parse ${$("#bulk-src").value} for ${n} drive(s)?`, postprocess: `Parse + stitch ${n} drive(s)?`,
-      prune: `Delete stitched camera segments for ${n} drive(s)?\n\nOnly cameras whose stitched video covers every segment and checks out are touched. Logs and videos are kept.` }[action];
-    if (!confirm(what + "\n\nThey run one drive at a time; progress shows in the bottom-right corner.")) return;
+      prune: `Delete stitched camera segments for ${n} drive(s)?\n\nOnly cameras whose stitched video covers every segment and checks out are touched. Logs and videos are kept.`,
+      delete: `Delete ${n} drive(s) from this computer?\n\nLogs, stitched videos and everything else for them is removed (not from the device or comma's servers). Syncing won't download them again; you can restore them under Device → Deleted drives.` }[action];
+    if (!confirm(action === "delete" ? what : what + "\n\nThey run one drive at a time; progress shows in the bottom-right corner.")) return;
     try {
       const r = await api.post("/api/bulk", { keys: [...SEL.picked], action, source: $("#bulk-src").value });
       let left = r.jobs.length;
@@ -577,7 +578,7 @@ function renderInfo() {
     if (!confirm("Delete the parsed log data for this drive? It's rebuilt when you parse again. Downloaded files and stitched videos stay.")) return;
     await api.del(`/api/routes/${encodeURIComponent(R.id)}?what=cache`); R.id = null; route();
   } }, "Clear parsed data"), " ", h("button", { class: "btn sm ghost", onclick: async () => {
-    if (!confirm("Delete this drive from this computer (not from the device)?")) return;
+    if (!confirm("Delete this drive from this computer (not from the device or comma's servers)?\n\nLogs, stitched videos and everything else for it is removed. Syncing won't download it again; you can restore it under Device → Deleted drives.")) return;
     await api.del(`/api/routes/${encodeURIComponent(R.id)}?what=all`); location.hash = "#/";
   } }, "Delete local copy")));
   if (R.summary.clips?.length) {
@@ -2035,8 +2036,8 @@ async function loadCloudRoutes() {
         pull(v === "default" ? CONFIG.config.cloud_sync_files : v === "all" ? CONFIG.file_kinds : [v]);
       };
       const local = Object.values(r.have).some((x) => x > 0);
-      tb.append(h("tr", {},
-        h("td", {}, local ? h("a", { href: "#/route/" + encodeURIComponent(r.key) }, r.id) : r.id,
+      tb.append(h("tr", { class: r.deleted ? "is-deleted" : "" },
+        h("td", {}, local ? h("a", { href: "#/route/" + encodeURIComponent(r.key) }, r.id) : r.id, deletedTag(r),
           h("div", { class: "muted small" }, r.start_ms ? new Date(r.start_ms).toLocaleString() : "")),
         h("td", {}, String(r.segments)),
         cell(r, ["qlog", "rlog"]), cell(r, ["qcamera"]), cell(r, ["fcamera"]), cell(r, ["ecamera"]), cell(r, ["dcamera"]),
@@ -2073,8 +2074,31 @@ async function loadDeviceView() {
   $("#schema-note").textContent = CONFIG.schema ? "Log schema is cached locally." : "Log schema not fetched yet — it is pulled from the device on first sync.";
   refreshDevice();
   loadRemote();
+  loadDeleted();
   loadEncoders();
 }
+// ------------------------------------------------------------------ deleted drives
+const deletedTag = (r) => r.deleted ? h("span", { class: "tag red", title: "You deleted this drive from this computer, so syncing skips it. Pulling it here downloads it again and takes it off the deleted list." }, "deleted") : null;
+async function loadDeleted() {
+  const box = $("#deleted-list"), all = $("#deleted-restore-all");
+  try {
+    const { deleted, names = {} } = await api.get("/api/deleted");
+    box.innerHTML = "";
+    all.classList.toggle("hidden", deleted.length < 2);
+    if (!deleted.length) { box.textContent = "None. Drives you delete with “Delete local copy” or the Delete button on the drives page show up here."; return; }
+    const restore = async (body) => { await api.post("/api/deleted/restore", body); loadDeleted(); loadRemote(); loadCloudRoutes?.(); };
+    for (const d of deleted) {
+      const when = d.start_ms ? new Date(d.start_ms).toLocaleString() : d.route;
+      const bits = [d.duration_s ? fmtDur(d.duration_s) : null, d.distance_m ? fmtDist(d.distance_m) : null].filter(Boolean).join(" · ");
+      box.append(h("div", { class: "deleted-row" },
+        h("div", {}, h("b", {}, when), " ", h("span", { class: "muted" }, names[d.dongle] || d.dongle),
+          h("div", { class: "mono muted small" }, d.route + (bits ? "  ·  " + bits : "") + "  ·  deleted " + new Date(d.at * 1000).toLocaleDateString())),
+        h("button", { class: "btn ghost sm", type: "button", onclick: () => restore({ keys: [d.key] }) }, "Restore")));
+    }
+    all.onclick = () => { if (confirm(`Restore all ${deleted.length} deleted drives? The next sync downloads them again.`)) restore({ all: true }); };
+  } catch (e) { box.textContent = e.message; }
+}
+
 async function loadRemote() {
   const tb = $("#remote-table tbody"); tb.innerHTML = `<tr><td colspan="9" class="muted">Loading…</td></tr>`;
   try {
@@ -2100,8 +2124,9 @@ async function loadRemote() {
         if (!v) return;
         pull(v === "default" ? CONFIG.config.sync_files : v === "all" ? CONFIG.file_kinds : [v]);
       };
-      tb.append(h("tr", {},
-        h("td", {}, h("a", { href: "#/route/" + encodeURIComponent(r.key) }, r.id), h("div", { class: "muted small" }, new Date(r.mtime * 1000).toLocaleString())),
+      tb.append(h("tr", { class: r.deleted ? "is-deleted" : "" },
+        h("td", {}, r.deleted ? r.id : h("a", { href: "#/route/" + encodeURIComponent(r.key) }, r.id), deletedTag(r),
+          h("div", { class: "muted small" }, new Date(r.mtime * 1000).toLocaleString())),
         h("td", {}, String(r.segments)),
         h("td", {}, fmtBytes(Object.values(r.bytes).reduce((a, b) => a + b, 0))),
         cell(r, ["qlog", "rlog"]), cell(r, ["qcamera"]), cell(r, ["fcamera"]), cell(r, ["ecamera"]), cell(r, ["dcamera"]),

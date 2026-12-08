@@ -84,6 +84,12 @@ select { padding-right: 4px; }
 .tag { font: 11px var(--mono); color: var(--muted); border: 1px solid var(--line-2); padding: 1px 6px; border-radius: 5px; }
 .tag.warn { color: var(--amber); border-color: rgba(243,182,65,.35); }
 .tag.red { color: var(--red); border-color: rgba(255,95,90,.35); }
+td .tag { margin-left: 6px; }
+tr.is-deleted td { opacity: .55; }
+tr.is-deleted td:last-child { opacity: 1; }
+.deleted-list { display: grid; gap: 6px; max-height: 320px; overflow: auto; }
+.deleted-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 8px; border: 1px solid var(--line-2); border-radius: 7px; }
+.btn.danger { color: var(--red); }
 
 /* route view */
 #view-route { padding: 14px 16px; height: calc(100vh - 52px); display: flex; flex-direction: column; }

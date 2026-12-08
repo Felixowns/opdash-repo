@@ -40,6 +40,7 @@
       <button class="btn sm" data-bulk="reparse" title="Parse the logs again from scratch (e.g. after a DBC or opdash update)">Re-parse</button>
       <button class="btn sm ghost" data-bulk="postprocess" title="Parse logs and stitch any cameras not stitched yet">Parse + stitch</button>
       <button class="btn sm ghost" data-bulk="prune" title="Delete camera segments already in a verified stitched video (logs kept)">Free up space</button>
+      <button class="btn sm ghost danger" data-bulk="delete" title="Delete the drives from this computer (logs, videos, everything) and don't download them again">Delete</button>
     </div>
     <div id="drive-grid" class="drive-grid"></div>
     <div id="drives-empty" class="empty hidden">
@@ -261,6 +262,12 @@
         <pre class="diag hidden" id="dev-diag-out"></pre>
         <div class="form-actions"><button class="btn ghost sm" id="fetch-schema">Re-fetch log schema</button></div>
         <p class="muted small" id="schema-note"></p>
+      </div>
+      <div class="card">
+        <h2>Deleted drives</h2>
+        <p class="muted small">Drives you deleted from this computer. Syncing skips them, from the device and from comma's servers. Restore one and the next sync downloads it again (if it's still on the device or comma's servers). Pulling a deleted drive by name from the tables below restores it too.</p>
+        <div id="deleted-list" class="deleted-list muted small">Loading…</div>
+        <div class="form-actions"><button class="btn ghost sm hidden" type="button" id="deleted-restore-all">Restore all</button></div>
       </div>
       <div class="card">
         <h2>Storage folder</h2>

@@ -416,7 +416,12 @@ class App:
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     shutil.move(str(src), str(dst))
                     self.stores.clear()
-        wanted = plan_sync(remote, lib, dongle, kinds, routes)
+        if routes is None:
+            # drives deleted on purpose stay deleted; pulling one by name brings it back
+            gone = lib.deleted_routes()
+            wanted = plan_sync({r: v for r, v in remote.items() if r not in gone}, lib, dongle, kinds, None)
+        else:
+            wanted = plan_sync(remote, lib, dongle, kinds, routes)
         if not logs.find_log_capnp(self.cfg.schema_dir):
             job.update(0.0, "Fetching log schema")
             try:
@@ -507,6 +512,7 @@ class App:
             dongles = self.cfg["cloud_devices"] or [d["dongle_id"] for d in self.cloud_account_devices(True)]
         want = {r.split(":", 1)[-1] for r in routes} if routes else None
         lib = self.lib
+        gone = lib.deleted_routes() if want is None else set()
         workers = max(1, min(16, int(self.cfg["cloud_parallel"] or 6)))
         st = {"queued": 0, "done": 0, "failed": 0, "bytes": 0, "t0": time.time(), "planning": True, "phase": ""}
         lock = threading.Lock()
@@ -610,7 +616,7 @@ class App:
                 croutes = self.cloud.routes(dg, days)
                 names = sorted(croutes, key=lambda r: croutes[r]["start_ms"] or 0)
                 for i, route in enumerate(names):
-                    if want is not None and route not in want:
+                    if (want is not None and route not in want) or route in gone:
                         continue
                     key = make_key(dg, route)
                     src = lib.route_dir(make_key(UNKNOWN, route))
@@ -843,6 +849,16 @@ class App:
             else:
                 shutil.move(str(d), str(dst))
                 moved += 1
+        # the deleted-drives list lives beside the drives: merge it into the new folder's
+        old_del = Library(old).deleted() if old.exists() else {}
+        if old_del:
+            new_lib = Library(new_root)
+            for k, v in old_del.items():
+                new_lib.mark_deleted(k, v)
+            try:
+                (old / "deleted.json").unlink()
+            except OSError:
+                pass
         self.stores.clear()
         self.cfg.update({"storage_dir": str(new_root)})
         return {"moved": moved}
@@ -1004,6 +1020,7 @@ async def device_routes(request):
             return err(str(ex), 503)
         remote = d.remote_cache["routes"]
     local = A.lib.scan()
+    gone = A.lib.deleted_routes()
     out = []
     for rid, r in remote.items():
         key = make_key(dongle, rid)
@@ -1017,7 +1034,8 @@ async def device_routes(request):
                 if k in loc["segments"].get(num, {}) or num in stitched.get(k, ()):
                     have[k] += 1
         out.append({"id": rid, "key": key, "segments": len(r["segments"]), "mtime": r["mtime"], "bytes": r["bytes"],
-                    "have": have, "total": total, "stitched": {k: len(v) for k, v in stitched.items()}})
+                    "have": have, "total": total, "stitched": {k: len(v) for k, v in stitched.items()},
+                    "deleted": rid in gone})
     out.sort(key=lambda x: -x["mtime"])
     return JSONResponse({"routes": out, "at": d.remote_cache["at"] if d.remote_cache else None, "dongle": dongle})
 
@@ -1029,6 +1047,8 @@ async def device_sync(request):
         return e
     routes = body.get("routes")
     kinds = body.get("kinds")
+    if routes:
+        A.lib.undelete(routes)     # pulling a deleted drive by name means you want it back
     title = (f"Sync {len(routes)} route(s)" if routes else "Sync new drives") + f" · {d.name}"
     key = f"sync:{d.id}" if not routes else f"sync:{d.id}:{','.join(routes)}:{','.join(kinds or [])}"
     job = A.sync_jobs.submit("sync", title, A.sync, routes, kinds, d.id or None, key=key)
@@ -1138,6 +1158,7 @@ async def cloud_routes(request):
     except CloudError as e:
         return err(str(e), 503)
     out = []
+    gone = A.lib.deleted_routes()
     for route, r in croutes.items():
         key = make_key(dongle, route)
         have = A._local_has(key)
@@ -1153,7 +1174,7 @@ async def cloud_routes(request):
         stitched = {k: len(v) for k, v in A.lib.stitched(key).items()} if A.lib.exists(key) else {}
         out.append({"id": route, "key": key, "segments": len(r["segments"]), "start_ms": r["start_ms"],
                     "end_ms": r["end_ms"], "have": got, "uploaded": up if files is not None else None,
-                    "stitched": stitched})
+                    "stitched": stitched, "deleted": route in gone})
     out.sort(key=lambda x: -(x["start_ms"] or 0))
     return JSONResponse({"routes": out})
 
@@ -1171,6 +1192,8 @@ async def cloud_sync_ep(request):
     if dongle and not valid_name(dongle):
         return err("bad device id")
     routes, kinds = b.get("routes"), b.get("kinds")
+    if routes:
+        A.lib.undelete(routes)     # downloading a deleted drive by name means you want it back
     title = f"Download {len(routes)} drive(s) from comma" if routes else "Download new drives from comma"
     key = "cloud-sync" if not routes else f"cloud-sync:{dongle}:{','.join(routes)}:{','.join(kinds or [])}"
     job = A.cloud_jobs.submit("sync", title, A.cloud_sync, dongle, routes, kinds, key=key)
@@ -1427,6 +1450,36 @@ async def serve_clip(request):
     return FileResponse(p, media_type="video/mp4", filename=p.name)
 
 
+def delete_drive(key: str):
+    """Delete a drive from this computer and put it on the deleted list, so syncs skip it."""
+    lib = A.lib
+    info = {"at": int(time.time())}
+    try:
+        st = json.loads((lib.parsed_dir(key) / "stats.json").read_text())
+        info.update({"start_ms": st.get("start_unix_ms"), "duration_s": st.get("duration_s"),
+                     "distance_m": st.get("distance_m")})
+    except Exception:
+        pass
+    lib.mark_deleted(key, info)       # first: a sync running right now won't re-create it
+    A.stores.clear()
+    shutil.rmtree(lib.route_dir(key), ignore_errors=True)
+
+
+async def deleted_list(request):
+    d = A.lib.deleted()
+    out = [{"key": k, "dongle": k.split(":", 1)[0], "route": k.split(":", 1)[1], **v} for k, v in d.items() if ":" in k]
+    out.sort(key=lambda x: -(x.get("start_ms") or x.get("at", 0) * 1000))
+    return JSONResponse({"deleted": out, "names": A.device_names()})
+
+
+async def deleted_restore(request):
+    b = _json(await request.body())
+    keys = [str(k) for k in (b.get("keys") or [])]
+    if b.get("all"):
+        keys = list(A.lib.deleted())
+    return JSONResponse({"restored": A.lib.undelete(keys)})
+
+
 async def delete_route(request):
     rid, lib = _route_or_404(request)
     if rid is None:
@@ -1435,7 +1488,7 @@ async def delete_route(request):
     L = A.lib
     A.stores.clear()
     if what == "all":
-        shutil.rmtree(L.route_dir(rid), ignore_errors=True)
+        delete_drive(rid)
     else:
         # parsed data only: stitched videos may be the only copy once segments are pruned
         shutil.rmtree(L.parsed_dir(rid), ignore_errors=True)
@@ -1568,7 +1621,7 @@ async def reprocess_route(request):
 
 
 async def bulk_action(request):
-    """Run an action on many drives: {"keys": [...], "action": "reparse"|"postprocess"|"prune",
+    """Run an action on many drives: {"keys": [...], "action": "reparse"|"postprocess"|"prune"|"delete",
     "source": "rlog"|"qlog"}. Queued one drive at a time."""
     b = _json(await request.body())
     action = b.get("action")
@@ -1587,6 +1640,8 @@ async def bulk_action(request):
         elif action == "prune":
             jobs.append(A.video_jobs.submit("prune", f"Free up space · {name}", A.prune, k,
                                             key=f"prune:{k}").as_dict())
+        elif action == "delete":
+            delete_drive(k)
         else:
             return err("Unknown action.")
     return JSONResponse({"queued": len(jobs), "jobs": jobs})
@@ -1695,6 +1750,8 @@ def create_app(data_dir: Path) -> Starlette:
         Route("/api/routes/{route}/clips/{name}", serve_clip),
         Route("/api/jobs", jobs),
         Route("/api/bulk", bulk_action, methods=["POST"]),
+        Route("/api/deleted", deleted_list),
+        Route("/api/deleted/restore", deleted_restore, methods=["POST"]),
         Route("/api/routes/{route}/values", signal_values),
         Route("/api/routes/{route}/prune", prune_route, methods=["POST"]),
         Route("/api/routes/{route}/postprocess", reprocess_route, methods=["POST"]),

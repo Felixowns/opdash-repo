@@ -149,6 +149,45 @@ class Library:
         except ValueError:
             return False
 
+    # ---------- drives deleted on purpose (kept in the storage folder, outside any drive, so
+    # syncing from the device or comma's servers doesn't bring them back)
+    def _deleted_file(self) -> Path:
+        return self.root / "deleted.json"
+
+    def deleted(self) -> dict[str, dict]:
+        try:
+            d = json.loads(self._deleted_file().read_text())
+            return d if isinstance(d, dict) else {}
+        except Exception:
+            return {}
+
+    def deleted_routes(self) -> set[str]:
+        """Route names (without device id), so a drive also stays deleted if it was filed under
+        "unknown" when it was deleted."""
+        return {k.split(":", 1)[1] for k in self.deleted() if ":" in k}
+
+    def _write_deleted(self, d: dict):
+        self.root.mkdir(parents=True, exist_ok=True)
+        tmp = self._deleted_file().with_suffix(".tmp")
+        tmp.write_text(json.dumps(d, indent=1, sort_keys=True))
+        tmp.replace(self._deleted_file())
+
+    def mark_deleted(self, key: str, info: dict):
+        d = self.deleted()
+        d[key] = info
+        self._write_deleted(d)
+
+    def undelete(self, keys) -> int:
+        """Take drives off the deleted list. Accepts keys or plain route names."""
+        d = self.deleted()
+        names = {k.split(":", 1)[-1] for k in keys}
+        gone = [k for k in d if k in keys or k.split(":", 1)[-1] in names]
+        for k in gone:
+            del d[k]
+        if gone:
+            self._write_deleted(d)
+        return len(gone)
+
     # ---------- moving things in
     def adopt_segment_dir(self, src: Path, key: str, num: int, move: bool = True) -> int:
         """Put the files of one segment folder into the library. Returns files placed."""

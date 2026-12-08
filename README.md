@@ -43,6 +43,7 @@ Ticking "Move drives already saved" moves everything over. Layout:
 <storage>\<device ID>\<route>\video\   stitched videos (one per camera)
 <storage>\<device ID>\<route>\clips\   exported clips
 <storage>\<device ID>\<route>\.opdash\ parsed logs + stats (safe to delete; rebuilt on demand)
+<storage>\deleted.json                  drives you deleted, so syncing skips them
 ```
 
 **Import drives** (Device tab) brings in drives already on this computer: `route\000_rlog.zst`,
@@ -63,6 +64,11 @@ Sync pulls qlog + rlog + qcamera by default (small). Pull full‑res road / wide
 video per drive from the **Device** table (**Pull… → Road camera (full)**). Turn on
 **Auto‑sync** to grab new drives whenever the device is on your Wi‑Fi (it skips while
 driving).
+
+**Deleting drives**: **Delete local copy** on a drive (or **Select → Delete** on the drives
+page) removes it from this computer and adds it to `<storage>\deleted.json`, so neither sync
+downloads it again. Restore it under **Device → Deleted drives**, or pull it by name from the
+device or comma tables.
 
 ## What it does
 
