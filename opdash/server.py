@@ -24,8 +24,9 @@ from .cloud import Cloud, CloudError
 from .config import FILE_KINDS, Config
 from .device import (Device, DeviceError, fetch_dbc, fetch_dbc_github, fetch_named_dbc, plan_sync,
                      platform_dbc)
+from .drivecache import DriveCache
 from .jobs import JobQueue
-from .routes import UNKNOWN, Library, import_folder, make_key, parse_key, route_summary, valid_name
+from .routes import SCAN_WORKERS, UNKNOWN, Library, import_folder, make_key, parse_key, route_summary, valid_name
 
 WEB = Path(__file__).resolve().parent.parent / "web"
 
@@ -46,8 +47,15 @@ class App:
         video.PREFERRED_ENCODER = self.cfg.get("video_encoder") or "auto"
         threading.Thread(target=self._detect_encoders, daemon=True).start()
         self.stores: dict[tuple, logs.SignalStore] = {}
-        self.lib.root.mkdir(parents=True, exist_ok=True)
+        self.drives = DriveCache(lambda: self.lib, data_dir / "drive_list.json")
+        for q in (self.jobs, self.sync_jobs, self.cloud_jobs, self.parse_jobs, self.video_jobs):
+            q.on_done = self.drives.request
+        try:
+            self.lib.root.mkdir(parents=True, exist_ok=True)
+        except OSError as e:        # e.g. a network share that's offline: start anyway
+            print(f"[opdash] storage folder {self.lib.root} can't be reached: {e}")
         self._migrate_old_layout()
+        self.drives.start()
         self._auto_thread = threading.Thread(target=self._auto_sync_loop, daemon=True)
         self._auto_thread.start()
         self.jobs.submit("stats", "Update drive stats", self.refresh_all_stats, key="restats")
@@ -1019,13 +1027,17 @@ async def device_routes(request):
         if not d.remote_cache:
             return err(str(ex), 503)
         remote = d.remote_cache["routes"]
-    local = A.lib.scan()
-    gone = A.lib.deleted_routes()
+    def on_disk():
+        local = A.lib.scan()
+        mine = [k for k in (make_key(dongle, rid) for rid in remote) if k in local]
+        with ThreadPoolExecutor(SCAN_WORKERS) as pool:
+            return local, dict(zip(mine, pool.map(A.lib.stitched, mine))), A.lib.deleted_routes()
+    local, all_stitched, gone = await _threaded(on_disk)
     out = []
     for rid, r in remote.items():
         key = make_key(dongle, rid)
         loc = local.get(key, {"segments": {}})
-        stitched = {k: set(v) for k, v in A.lib.stitched(key).items()} if key in local else {}
+        stitched = {k: set(v) for k, v in all_stitched.get(key, {}).items()}
         have = {k: 0 for k in FILE_KINDS}
         total = {k: 0 for k in FILE_KINDS}
         for num, files in r["segments"].items():
@@ -1201,15 +1213,20 @@ async def cloud_sync_ep(request):
 
 
 async def list_routes(request):
-    lib = A.lib
-    out = [route_summary(k, r, lib) for k, r in lib.scan().items()]
-    out.sort(key=lambda x: -((x["stats"] or {}).get("start_unix_ms") or x["mtime"] * 1000))
-    return JSONResponse({"routes": out, "storage": str(lib.root), "names": A.device_names()})
+    """Always answered from memory; ?known=<version> skips the drives if they haven't changed."""
+    q = request.query_params
+    return Response(A.drives.response(A.device_names(), q.get("known", ""), poll="poll" in q),
+                    media_type="application/json")
 
 
-def _route_or_404(request):
+async def refresh_routes(request):
+    A.drives.request()
+    return JSONResponse({"refreshing": True})
+
+
+async def _route_or_404(request):
     rid = request.path_params["route"]
-    if not parse_key(rid) or not A.lib.exists(rid):
+    if not parse_key(rid) or not await _threaded(A.lib.exists, rid):
         return None, err("route not found", 404)
     return rid, None
 
@@ -1253,16 +1270,22 @@ def video_sync(st) -> dict:
 
 
 async def get_route(request):
-    rid, lib = _route_or_404(request)
+    rid, lib = await _route_or_404(request)
     if rid is None:
         return lib
     L = A.lib
-    segs = L.segment_files(rid)
-    size = sum(f.stat().st_size for fs in segs.values() for f in fs.values())
-    mtime = max((f.stat().st_mtime for fs in segs.values() for f in fs.values()), default=0)
-    summ = route_summary(rid, {"segments": segs, "mtime": mtime, "bytes": size}, L)
-    summ["videos"] = video.existing_videos(L.video_dir(rid))
-    summ["processed"] = {s: (L.parsed_dir(rid) / s / "index.json").exists() for s in ("qlog", "rlog")}
+
+    def read():
+        segs = L.segment_files(rid)
+        sts = [f.stat() for fs in segs.values() for f in fs.values()]
+        summ = route_summary(rid, {"segments": segs, "mtime": max((s.st_mtime for s in sts), default=0),
+                                   "bytes": sum(s.st_size for s in sts)}, L)
+        summ["videos"] = video.existing_videos(L.video_dir(rid))
+        summ["processed"] = {s: (L.parsed_dir(rid) / s / "index.json").exists() for s in ("qlog", "rlog")}
+        clips = L.clips_dir(rid)
+        summ["clips"] = sorted(p.name for p in clips.glob("*.mp4")) if clips.exists() else []
+        return summ
+    summ = await _threaded(read)
 
     def sync():
         out = {}
@@ -1275,13 +1298,11 @@ async def get_route(request):
                     print(f"[opdash] video sync for {rid} {s}: {e}")
         return out
     summ["video_sync"] = await _threaded(sync)
-    clips = L.clips_dir(rid)
-    summ["clips"] = sorted(p.name for p in clips.glob("*.mp4")) if clips.exists() else []
     return JSONResponse(summ)
 
 
 async def process_route(request):
-    rid, _ = _route_or_404(request)
+    rid, _ = await _route_or_404(request)
     if rid is None:
         return _
     source = _json(await request.body()).get("source", "qlog")
@@ -1404,7 +1425,7 @@ async def export_csv(request):
 
 
 async def build_video(request):
-    rid, _ = _route_or_404(request)
+    rid, _ = await _route_or_404(request)
     if rid is None:
         return _
     body = _json(await request.body())
@@ -1430,7 +1451,7 @@ async def serve_video(request):
 
 
 async def make_clip(request):
-    rid, _ = _route_or_404(request)
+    rid, _ = await _route_or_404(request)
     if rid is None:
         return _
     b = _json(await request.body())
@@ -1463,6 +1484,10 @@ def delete_drive(key: str):
     lib.mark_deleted(key, info)       # first: a sync running right now won't re-create it
     A.stores.clear()
     shutil.rmtree(lib.route_dir(key), ignore_errors=True)
+    if lib.exists(key):
+        A.drives.request()            # something couldn't be deleted: show what's left
+    else:
+        A.drives.remove(key)
 
 
 async def deleted_list(request):
@@ -1481,17 +1506,18 @@ async def deleted_restore(request):
 
 
 async def delete_route(request):
-    rid, lib = _route_or_404(request)
+    rid, lib = await _route_or_404(request)
     if rid is None:
         return lib
     what = request.query_params.get("what", "cache")
     L = A.lib
     A.stores.clear()
     if what == "all":
-        delete_drive(rid)
+        await _threaded(delete_drive, rid)
     else:
         # parsed data only: stitched videos may be the only copy once segments are pruned
-        shutil.rmtree(L.parsed_dir(rid), ignore_errors=True)
+        await _threaded(lambda: shutil.rmtree(L.parsed_dir(rid), ignore_errors=True))
+        A.drives.request()
     return JSONResponse({"ok": True})
 
 
@@ -1603,7 +1629,7 @@ async def vendor(request):
 
 
 async def prune_route(request):
-    rid, _ = _route_or_404(request)
+    rid, _ = await _route_or_404(request)
     if rid is None:
         return _
     job = A.video_jobs.submit("prune", "Free up space", A.prune, rid, key=f"prune:{rid}")
@@ -1611,7 +1637,7 @@ async def prune_route(request):
 
 
 async def reprocess_route(request):
-    rid, _ = _route_or_404(request)
+    rid, _ = await _route_or_404(request)
     if rid is None:
         return _
     jobs = [j.as_dict() for j in A.schedule_processing(rid, True)]
@@ -1641,7 +1667,7 @@ async def bulk_action(request):
             jobs.append(A.video_jobs.submit("prune", f"Free up space · {name}", A.prune, k,
                                             key=f"prune:{k}").as_dict())
         elif action == "delete":
-            delete_drive(k)
+            await _threaded(delete_drive, k)
         else:
             return err("Unknown action.")
     return JSONResponse({"queued": len(jobs), "jobs": jobs})
@@ -1737,6 +1763,7 @@ def create_app(data_dir: Path) -> Starlette:
         Route("/api/device/sync", device_sync, methods=["POST"]),
         Route("/api/device/schema", device_schema, methods=["POST"]),
         Route("/api/routes", list_routes),
+        Route("/api/routes/refresh", refresh_routes, methods=["POST"]),
         Route("/api/routes/{route}", get_route, methods=["GET"]),
         Route("/api/routes/{route}", delete_route, methods=["DELETE"]),
         Route("/api/routes/{route}/process", process_route, methods=["POST"]),

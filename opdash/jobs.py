@@ -41,6 +41,7 @@ class JobQueue:
         self.pool = ThreadPoolExecutor(max_workers=workers)
         self.jobs: dict[str, Job] = {}
         self.lock = threading.Lock()
+        self.on_done = None         # called after every job, just before it shows as finished
 
     def submit(self, kind: str, title: str, fn, *args, key: str | None = None, **kwargs) -> Job:
         """Run fn(job, *args). Jobs with the same key are de-duplicated while active."""
@@ -59,7 +60,11 @@ class JobQueue:
         def run():
             job.status = "running"
             try:
-                job.result = fn(job, *args, **kwargs)
+                try:
+                    job.result = fn(job, *args, **kwargs)
+                finally:
+                    if self.on_done:
+                        self.on_done()
                 job.status = "done"
                 job.progress = 1.0
             except Exception as e:  # surface the reason in the UI

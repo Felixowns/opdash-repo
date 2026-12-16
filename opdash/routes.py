@@ -13,9 +13,11 @@ A route is identified in the app by the key "<dongle id>:<route>", e.g.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .config import kind_of
@@ -23,6 +25,7 @@ from .config import kind_of
 SEG_RE = re.compile(r"^(?P<route>.+)--(?P<num>\d+)$")
 NAME_RE = re.compile(r"^[A-Za-z0-9_\-]+$")
 UNKNOWN = "unknown"
+SCAN_WORKERS = 16
 
 
 def split_segment(name: str) -> tuple[str, int]:
@@ -129,19 +132,63 @@ class Library:
                 out[int(sdir.name)] = files
         return dict(sorted(out.items()))
 
+    def _scan_route(self, rdir: Path) -> dict | None:
+        """One drive's files. Every folder is listed once, and sizes and times come with the
+        listing, so there is no extra round trip per file on a network share. "sig" changes
+        whenever something route_summary() looks at changes."""
+        def ls(path):
+            with os.scandir(path) as it:
+                return [(e.name, e.is_dir(), e.stat()) for e in it]
+        try:
+            top = ls(rdir)
+            rdir_mtime = rdir.stat().st_mtime
+        except FileNotFoundError:       # deleted or moved while scanning
+            return None
+        segs, seen = {}, []
+        mtime, size, has_cache = 0.0, 0, False
+        for name, is_dir, st in top:
+            if not is_dir:
+                if name == "pruned.json":
+                    seen.append((name, st.st_size, st.st_mtime_ns))
+                continue
+            has_cache = has_cache or name in (".opdash", "video")
+            if not (name.isdigit() or name in (".opdash", "video")):
+                continue
+            try:
+                inside = ls(rdir / name)
+            except FileNotFoundError:
+                continue
+            files = {}
+            for f, _, fst in inside:
+                k = kind_of(f)
+                if name.isdigit():
+                    if not k:
+                        continue
+                    files[k] = rdir / name / f
+                    mtime, size = max(mtime, fst.st_mtime), size + fst.st_size
+                elif name == ".opdash" and f != "stats.json":
+                    continue
+                seen.append((f"{name}/{f}", fst.st_size, fst.st_mtime_ns))
+            if files:
+                segs[int(name)] = files
+        if not (segs or has_cache):
+            return None
+        mtime = mtime or rdir_mtime
+        return {"segments": dict(sorted(segs.items())), "mtime": mtime, "bytes": size,
+                "sig": [mtime, sorted(seen)]}
+
+    def map_routes(self, fn) -> dict:
+        """{key: fn(key, drive)} for every drive. Drives are read in parallel: nearly all of the
+        time goes to waiting for the disk or the network."""
+        def one(item):
+            key, rdir = item
+            r = self._scan_route(rdir)
+            return key, None if r is None else fn(key, r)
+        with ThreadPoolExecutor(SCAN_WORKERS, thread_name_prefix="scan") as pool:
+            return {k: v for k, v in pool.map(one, list(self._route_dirs())) if v is not None}
+
     def scan(self) -> dict:
-        routes: dict = {}
-        for key, rdir in self._route_dirs():
-            segs = self.segment_files(key)
-            mtime, size = 0.0, 0
-            for files in segs.values():
-                for f in files.values():
-                    st = f.stat()
-                    mtime, size = max(mtime, st.st_mtime), size + st.st_size
-            has_cache = (rdir / ".opdash").exists() or (rdir / "video").exists()
-            if segs or has_cache:
-                routes[key] = {"segments": segs, "mtime": mtime or rdir.stat().st_mtime, "bytes": size}
-        return routes
+        return self.map_routes(lambda key, r: r)
 
     def exists(self, key: str) -> bool:
         try:

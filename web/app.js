@@ -284,6 +284,7 @@ function togglePick(id, el) {
   selUi();
 }
 function initBulk() {
+  $("#drives-refresh").onclick = refreshDrives;
   $("#sel-toggle").onclick = () => { SEL.on = !SEL.on; if (!SEL.on) { SEL.picked.clear(); $$(".drive.picked").forEach((x) => x.classList.remove("picked")); } selUi(); };
   $("#sel-all").onclick = () => { SEL.all.forEach((id) => SEL.picked.add(id)); $$(".drive").forEach((x) => x.classList.add("picked")); selUi(); };
   $("#sel-none").onclick = () => { SEL.picked.clear(); $$(".drive.picked").forEach((x) => x.classList.remove("picked")); selUi(); };
@@ -303,11 +304,51 @@ function initBulk() {
   selUi();
 }
 
-async function loadDrives() {
-  const { routes, storage, names = {} } = await api.get("/api/routes");
+// The server answers with its last known list and refreshes it in the background. Show that list
+// right away, then check back until the refresh is done and redraw only if something changed.
+const DRIVES = { data: null, timer: null };
+const drivesShown = () => !$("#view-drives").classList.contains("hidden");
+
+async function loadDrives(poll = false) {
+  clearTimeout(DRIVES.timer);
+  let r;
+  try { r = await api.get(`/api/routes?known=${DRIVES.data?.version || ""}${poll ? "&poll=1" : ""}`); }
+  catch (e) { if (!poll) throw e; DRIVES.timer = setTimeout(() => loadDrives(true), 5000); return; }
+  if (!r.unchanged) DRIVES.data = r;
+  if (!drivesShown()) return;
+  if (!poll || !r.unchanged) {
+    const y = window.scrollY;
+    renderDrives(DRIVES.data, r.updated == null);
+    if (poll) window.scrollTo(0, y);
+  }
+  drivesStatus(r);
+  clearTimeout(DRIVES.timer);
+  // while a list is open, look again now and then for drives that arrived by auto-sync
+  DRIVES.timer = setTimeout(() => { if (drivesShown()) loadDrives(true); }, r.refreshing ? 1000 : 60000);
+}
+
+function drivesStatus({ updated, refreshing, error }) {
+  const el = $("#drives-updated"), btn = $("#drives-refresh");
+  btn.disabled = refreshing;
+  const at = updated ? new Date(updated * 1000) : null;
+  const when = at && (at.toDateString() === new Date().toDateString()
+    ? at.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })
+    : at.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }));
+  el.classList.toggle("bad", !!error && !refreshing);
+  el.textContent = refreshing ? "Refreshing…" : error ? `Storage can't be reached${when ? ` · list from ${when}` : ""}` : when ? `Updated ${when}` : "";
+  el.title = error || (at ? `Last checked ${at.toLocaleString()}` : "");
+}
+
+async function refreshDrives() {
+  $("#drives-refresh").disabled = true;
+  try { await api.post("/api/routes/refresh"); } catch { /* the next check shows the state */ }
+  loadDrives(true);
+}
+
+function renderDrives({ routes, storage, names = {} }, pending) {
   SEL.all = routes.map((r) => r.id);
   const grid = $("#drive-grid"); grid.innerHTML = "";
-  $("#drives-empty").classList.toggle("hidden", routes.length > 0);
+  $("#drives-empty").classList.toggle("hidden", routes.length > 0 || pending);
   let tot = { n: routes.length, dist: 0, eng: 0, time: 0 };
   const groups = new Map();
   for (const r of routes) { if (!groups.has(r.dongle)) groups.set(r.dongle, []); groups.get(r.dongle).push(r); }
